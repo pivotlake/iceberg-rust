@@ -32,6 +32,7 @@ use crate::error::Result;
 use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation};
 use crate::table::Table;
 use crate::transaction::merging::MergingSnapshotProducer;
+use crate::transaction::written_files::WrittenFiles;
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
@@ -276,11 +277,20 @@ impl RewriteFilesAction {
 #[async_trait]
 impl TransactionAction for RewriteFilesAction {
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+        self.commit_recording_files(table, &WrittenFiles::default())
+            .await
+    }
+
+    async fn commit_recording_files(
+        self: Arc<Self>,
+        table: &Table,
+        written_files: &WrittenFiles,
+    ) -> Result<ActionCommit> {
         self.validate()?;
         let current_manifests = self.load_current_manifests(table).await?;
         self.validate_no_new_deletes(table, &current_manifests)?;
         self.producer
-            .commit_snapshot(table, &current_manifests)
+            .commit_snapshot(table, &current_manifests, written_files)
             .await
     }
 }
@@ -1980,13 +1990,19 @@ mod tests {
     }
 
     /// A storage that reads and writes through the file IO of a table and
-    /// records the path of every read.
+    /// records the path of every read and of every write, failing the write
+    /// it is told to.
     #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
     struct RecordingStorage {
         #[serde(skip)]
         file_io: Option<FileIO>,
         #[serde(skip)]
         read_paths: Arc<Mutex<Vec<String>>>,
+        #[serde(skip)]
+        written_paths: Arc<Mutex<Vec<String>>>,
+        /// Which write fails, counting from one, if any.
+        #[serde(skip)]
+        failing_write_number: Option<usize>,
     }
 
     impl RecordingStorage {
@@ -1996,6 +2012,18 @@ mod tests {
 
         fn record_read(&self, path: &str) {
             self.read_paths.lock().unwrap().push(path.to_string());
+        }
+
+        fn record_write(&self, path: &str) -> Result<()> {
+            let mut written_paths = self.written_paths.lock().unwrap();
+            written_paths.push(path.to_string());
+            if self.failing_write_number == Some(written_paths.len()) {
+                return Err(Error::new(
+                    ErrorKind::Unexpected,
+                    format!("the write of {path} was made to fail"),
+                ));
+            }
+            Ok(())
         }
     }
 
@@ -2021,10 +2049,12 @@ mod tests {
         }
 
         async fn write(&self, path: &str, bs: Bytes) -> Result<()> {
+            self.record_write(path)?;
             self.file_io().new_output(path)?.write(bs).await
         }
 
         async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
+            self.record_write(path)?;
             self.file_io().new_output(path)?.writer().await
         }
 
@@ -2061,11 +2091,25 @@ mod tests {
     fn record_reads(table: &Table) -> (Table, Arc<Mutex<Vec<String>>>) {
         let storage = RecordingStorage {
             file_io: Some(table.file_io().clone()),
-            read_paths: Arc::default(),
+            ..Default::default()
         };
         let read_paths = Arc::clone(&storage.read_paths);
         let file_io = FileIOBuilder::new(Arc::new(storage)).build();
         (table.clone().with_file_io(file_io), read_paths)
+    }
+
+    /// `table` writing its files through a storage that fails the write
+    /// numbered `failing_write_number`, counting from one, and the paths of
+    /// the writes it was asked for.
+    fn fail_write(table: &Table, failing_write_number: usize) -> (Table, Arc<Mutex<Vec<String>>>) {
+        let storage = RecordingStorage {
+            file_io: Some(table.file_io().clone()),
+            failing_write_number: Some(failing_write_number),
+            ..Default::default()
+        };
+        let written_paths = Arc::clone(&storage.written_paths);
+        let file_io = FileIOBuilder::new(Arc::new(storage)).build();
+        (table.clone().with_file_io(file_io), written_paths)
     }
 
     /// How many of the reads at `read_paths` were of the manifest list of the
@@ -2211,5 +2255,44 @@ mod tests {
             "kept/1.parquet",
             "kept/2.parquet"
         ]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_whose_manifest_write_fails_leaves_no_manifest_behind() {
+        let catalog = new_memory_catalog().await;
+        let mut table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let mut removed_files = Vec::new();
+        for manifest_number in 0..3 {
+            let kept = make_data_file(&table, &format!("kept/{manifest_number}.parquet"), 10, 100);
+            let removed = make_data_file(
+                &table,
+                &format!("removed/{manifest_number}.parquet"),
+                10,
+                100,
+            );
+            table = append_files(&catalog, &table, vec![kept, removed.clone()]).await;
+            removed_files.push(removed);
+        }
+        let added = make_data_file(&table, "added.parquet", 30, 300);
+        let (table, written_paths) = fail_write(&table, 2);
+
+        let tx = Transaction::new(&table);
+        let mut action = tx.rewrite_files().add_file(added);
+        for removed in removed_files {
+            action = action.delete_file(removed);
+        }
+        let error = action
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::Unexpected);
+        let written_paths = written_paths.lock().unwrap().clone();
+        assert_eq!(written_paths.len(), 3);
+        for path in written_paths {
+            assert!(!table.file_io().exists(&path).await.unwrap());
+        }
     }
 }
