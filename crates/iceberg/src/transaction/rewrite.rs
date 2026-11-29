@@ -311,8 +311,8 @@ mod tests {
     };
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
-        MAIN_BRANCH, ManifestEntryRef, ManifestFile, ManifestListWriter, ManifestStatus,
+        DataContentType, DataFileBuilder, DataFileFormat, Datum, EncodedManifest, FormatVersion,
+        Literal, MAIN_BRANCH, ManifestEntryRef, ManifestFile, ManifestListWriter, ManifestStatus,
         ManifestWriterBuilder, NestedField, Operation, PrimitiveType, Schema, Snapshot,
         SnapshotRef, SnapshotReference, SnapshotRetention, Struct, TableProperties, Transform,
         Type, UnboundPartitionSpec,
@@ -2294,5 +2294,234 @@ mod tests {
         for path in written_paths {
             assert!(!table.file_io().exists(&path).await.unwrap());
         }
+    }
+
+    /// How many of the reads at `read_paths` were of the manifest
+    /// `manifest_file` lists.
+    fn count_manifest_reads(
+        read_paths: &Mutex<Vec<String>>,
+        manifest_file: &ManifestFile,
+    ) -> usize {
+        let read_paths = read_paths.lock().unwrap();
+        read_paths
+            .iter()
+            .filter(|path| **path == manifest_file.manifest_path)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_reads_no_manifest_this_process_wrote() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let f3 = make_data_file(&table, "test/3.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone(), f2]).await;
+        let manifest_file = load_current_manifests(&table).await.remove(0);
+        let (table, read_paths) = record_reads(&table);
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .rewrite_files()
+            .with_check_duplicate(false)
+            .delete_file(f1)
+            .add_file(f3);
+        let committed = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        assert_eq!(count_manifest_reads(&read_paths, &manifest_file), 0);
+        let entries = load_current_entries(&committed).await;
+        assert_eq!(collect_live_paths(&entries), [
+            "test/2.parquet",
+            "test/3.parquet"
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_reads_a_manifest_not_held_once_and_holds_it() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let f3 = make_data_file(&table, "test/3.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone(), f2]).await;
+        let manifest_file = load_current_manifests(&table).await.remove(0);
+        EncodedManifest::forget_under(table.metadata().location());
+        let (table, read_paths) = record_reads(&table);
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .rewrite_files()
+            .with_check_duplicate(false)
+            .delete_file(f1)
+            .add_file(f3);
+        let committed = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        assert_eq!(count_manifest_reads(&read_paths, &manifest_file), 1);
+        assert!(EncodedManifest::find(&manifest_file.manifest_path).is_some());
+        let entries = load_current_entries(&committed).await;
+        assert_eq!(collect_live_paths(&entries), [
+            "test/2.parquet",
+            "test/3.parquet"
+        ]);
+    }
+
+    /// A data file of `table` at `path` that states every statistic a
+    /// manifest records of a file.
+    fn make_data_file_with_statistics(table: &Table, path: &str) -> DataFile {
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(path.to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(10)
+            .partition(Struct::from_iter([Some(Literal::long(1))]))
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .column_sizes(HashMap::from([(1, 11), (2, 22)]))
+            .value_counts(HashMap::from([(1, 10), (2, 10)]))
+            .null_value_counts(HashMap::from([(1, 0), (2, 3)]))
+            .nan_value_counts(HashMap::from([(2, 1)]))
+            .lower_bounds(HashMap::from([(1, Datum::long(1)), (2, Datum::long(-5))]))
+            .upper_bounds(HashMap::from([(1, Datum::long(1)), (2, Datum::long(500))]))
+            .key_metadata(Some(vec![1, 2, 3]))
+            .split_offsets(Some(vec![4, 1024]))
+            .sort_order_id(1)
+            .build()
+            .unwrap()
+    }
+
+    /// Remove one file from a manifest of a table with row lineage that also
+    /// lists a file stating every statistic, and return that file's entry as
+    /// the manifest listed it and as the manifest that took its place does.
+    /// With `is_manifest_held` the rewrite takes the manifest's entries from
+    /// the manifests held, and reads them from its file otherwise.
+    async fn rewrite_manifest_keeping_a_file_with_statistics(
+        is_manifest_held: bool,
+    ) -> (ManifestEntryRef, ManifestEntryRef) {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let kept = make_data_file_with_statistics(&table, "test/kept.parquet");
+        let removed = make_data_file(&table, "test/removed.parquet", 20, 100);
+        let added = make_data_file(&table, "test/added.parquet", 20, 100);
+        let table = append_files(&catalog, &table, vec![kept, removed.clone()]).await;
+        let entries_before = load_current_entries(&table).await;
+        if !is_manifest_held {
+            EncodedManifest::forget_under(table.metadata().location());
+        }
+
+        let tx = Transaction::new(&table);
+        let action = tx.rewrite_files().delete_file(removed).add_file(added);
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        let entries = load_current_entries(&table).await;
+        (
+            find_entry_by_path(&entries_before, "test/kept.parquet").clone(),
+            find_entry_by_path(&entries, "test/kept.parquet").clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_carries_a_kept_file_of_a_held_manifest_with_every_field() {
+        let (before, after) = rewrite_manifest_keeping_a_file_with_statistics(true).await;
+
+        assert_eq!(after.status(), ManifestStatus::Existing);
+        assert_eq!(after.data_file(), before.data_file());
+        assert_eq!(after.snapshot_id(), before.snapshot_id());
+        assert_eq!(after.sequence_number(), before.sequence_number());
+        assert_eq!(after.file_sequence_number, before.file_sequence_number);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_carries_a_kept_file_of_a_manifest_not_held_with_every_field() {
+        let (before, after) = rewrite_manifest_keeping_a_file_with_statistics(false).await;
+
+        assert_eq!(after.status(), ManifestStatus::Existing);
+        assert_eq!(after.data_file(), before.data_file());
+        assert_eq!(after.snapshot_id(), before.snapshot_id());
+        assert_eq!(after.sequence_number(), before.sequence_number());
+        assert_eq!(after.file_sequence_number, before.file_sequence_number);
+    }
+
+    #[tokio::test]
+    async fn test_append_merging_manifests_this_process_wrote_reads_none() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let min_count_to_merge = TableProperties::PROPERTY_COMMIT_MANIFEST_MIN_COUNT_TO_MERGE;
+        let table = set_table_properties(&catalog, &table, &[(min_count_to_merge, "2")]).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let f3 = make_data_file(&table, "test/3.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1]).await;
+        let table = append_files(&catalog, &table, vec![f2]).await;
+        let manifests_before = load_current_manifests(&table).await;
+        let (table, read_paths) = record_reads(&table);
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .fast_append()
+            .with_check_duplicate(false)
+            .with_manifest_merge(true)
+            .add_data_files(vec![f3]);
+        let committed = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        for manifest_file in &manifests_before {
+            assert_eq!(count_manifest_reads(&read_paths, manifest_file), 0);
+        }
+        assert_eq!(load_current_manifests(&committed).await.len(), 1);
+        let entries = load_current_entries(&committed).await;
+        assert_eq!(collect_live_paths(&entries), [
+            "test/1.parquet",
+            "test/2.parquet",
+            "test/3.parquet"
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_reads_a_manifest_held_as_another_format_version_lays_it_out() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v1_minimal_table_in_catalog(&catalog).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let f3 = make_data_file(&table, "test/3.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone(), f2]).await;
+        let manifest_file = load_current_manifests(&table).await.remove(0);
+        let tx = Transaction::new(&table);
+        let upgrade = tx
+            .upgrade_table_version()
+            .set_format_version(FormatVersion::V2);
+        let table = upgrade.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        let (table, read_paths) = record_reads(&table);
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .rewrite_files()
+            .with_check_duplicate(false)
+            .delete_file(f1)
+            .add_file(f3);
+        let committed = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        assert_eq!(count_manifest_reads(&read_paths, &manifest_file), 1);
+        let entries = load_current_entries(&committed).await;
+        assert_eq!(collect_live_paths(&entries), [
+            "test/2.parquet",
+            "test/3.parquet"
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_holds_no_manifest_whose_write_failed() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone()]).await;
+        let (table, written_paths) = fail_write(&table, 1);
+
+        let tx = Transaction::new(&table);
+        let action = tx.rewrite_files().delete_file(f1).add_file(f2);
+        let outcome = action.apply(tx).unwrap().commit(&catalog).await;
+
+        assert!(outcome.is_err());
+        let failed_path = written_paths.lock().unwrap()[0].clone();
+        assert!(EncodedManifest::find(&failed_path).is_none());
     }
 }

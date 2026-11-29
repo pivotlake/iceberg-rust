@@ -29,7 +29,8 @@ use futures::future::try_join_all;
 
 use crate::error::Result;
 use crate::spec::{
-    Manifest, ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus, TableProperties,
+    EncodedEntry, EncodedManifest, EntryCodec, ManifestContentType, ManifestFile, ManifestStatus,
+    TableProperties,
 };
 use crate::table::Table;
 use crate::transaction::merging::new_manifest_writer;
@@ -193,13 +194,29 @@ impl ManifestMergeManager {
             return Ok(None);
         };
 
-        let inputs = try_join_all(
-            bin.iter()
-                .map(|manifest_file| read_merge_input(table, snapshot_id, manifest_file)),
-        )
+        let Some(codec) = EntryCodec::of_table(table, bin[0].partition_spec_id) else {
+            return Ok(None);
+        };
+
+        // Everything an entry inherits is resolved as it is read: the
+        // snapshot that added its file, its sequence numbers and, on a table
+        // with row lineage, its `first_row_id`. A manifest the commit in
+        // progress wrote is not in a manifest list yet and has no
+        // `first_row_id` of its own, so its entries are read with the
+        // `first_row_id` they state. The entries come as the bytes a manifest
+        // stores them in, from the manifests held when they are, so the
+        // merged manifest is written by copying them.
+        let inputs = try_join_all(bin.iter().map(|manifest_file| {
+            EncodedManifest::load_entries(
+                table,
+                manifest_file,
+                &codec,
+                manifest_file.added_snapshot_id == snapshot_id,
+            )
+        }))
         .await?;
         let mut merged_entries = Vec::new();
-        for entry in inputs.iter().flat_map(|manifest| manifest.entries()) {
+        for entry in inputs.into_iter().flatten() {
             let Some(merged_entry) = to_merged_entry(entry, snapshot_id) else {
                 continue;
             };
@@ -219,13 +236,7 @@ impl ManifestMergeManager {
             schema.clone(),
             partition_spec.as_ref().clone(),
         )?;
-        for entry in merged_entries {
-            match entry.status {
-                ManifestStatus::Added => writer.add_entry(entry)?,
-                ManifestStatus::Existing => writer.add_existing_entry(entry)?,
-                ManifestStatus::Deleted => writer.add_delete_entry(entry)?,
-            }
-        }
+        writer.add_encoded_entries(merged_entries, &codec)?;
         writer.write_manifest_file().await.map(Some)
     }
 }
@@ -256,30 +267,9 @@ fn pack_from_end(lengths: &[u64], target_size_bytes: u64) -> Vec<Range<usize>> {
     bins
 }
 
-/// Read `manifest_file` with everything its entries inherit resolved: the
-/// snapshot that added a file, its sequence numbers and, on a table with row
-/// lineage, its `first_row_id`.
-///
-/// A manifest the commit in progress wrote is not in a manifest list yet and
-/// has no `first_row_id` of its own, so its entries are read with the
-/// `first_row_id` they state.
-async fn read_merge_input(
-    table: &Table,
-    snapshot_id: i64,
-    manifest_file: &ManifestFile,
-) -> Result<Manifest> {
-    if manifest_file.added_snapshot_id == snapshot_id {
-        table
-            .manifest_reader()
-            .read_uncommitted(manifest_file)
-            .await
-    } else {
-        table.manifest_reader().read(manifest_file).await
-    }
-}
-
-/// `entry`, read by [`read_merge_input`], as the merged manifest written by
-/// the snapshot `snapshot_id` carries it; `None` when it is not carried.
+/// `entry`, read with everything it inherits resolved, as the merged manifest
+/// written by the snapshot `snapshot_id` carries it; `None` when it is not
+/// carried.
 ///
 /// - A file the snapshot adds stays `ADDED`. Its `first_row_id` is left to be
 ///   inherited from the merged manifest.
@@ -288,14 +278,14 @@ async fn read_merge_input(
 /// - Every other file is `EXISTING`, with the snapshot that added it, its
 ///   sequence numbers and its `first_row_id` stated, since the merged manifest
 ///   is listed under another snapshot, sequence number and `first_row_id`.
-fn to_merged_entry(entry: &ManifestEntry, snapshot_id: i64) -> Option<ManifestEntry> {
+fn to_merged_entry(entry: EncodedEntry, snapshot_id: i64) -> Option<EncodedEntry> {
     let is_of_this_snapshot = entry.snapshot_id() == Some(snapshot_id);
-    let mut merged_entry = entry.clone();
-    match entry.status() {
+    let mut merged_entry = entry;
+    match merged_entry.status() {
         ManifestStatus::Deleted if !is_of_this_snapshot => return None,
         ManifestStatus::Deleted => {}
         ManifestStatus::Added if is_of_this_snapshot => {
-            merged_entry.data_file.first_row_id = None;
+            merged_entry.first_row_id = None;
         }
         ManifestStatus::Added | ManifestStatus::Existing => {
             merged_entry.status = ManifestStatus::Existing;
@@ -325,7 +315,9 @@ fn parse_property<T: std::str::FromStr>(
 mod tests {
     use crate::Catalog;
     use crate::memory::tests::new_memory_catalog;
-    use crate::spec::{ManifestStatus, TableProperties};
+    use crate::spec::{
+        EncodedEntry, EncodedManifest, EntryCodec, ManifestEntry, ManifestStatus, TableProperties,
+    };
     use crate::table::Table;
     use crate::transaction::tests::{
         append_files, append_files_merging_manifests, collect_live_paths, find_entry_by_path,
@@ -334,6 +326,82 @@ mod tests {
     };
 
     const MIN_COUNT_TO_MERGE: &str = TableProperties::PROPERTY_COMMIT_MANIFEST_MIN_COUNT_TO_MERGE;
+
+    /// The bytes a manifest holds each of `entries` as.
+    fn write_entries(codec: &EntryCodec, entries: &[EncodedEntry]) -> Vec<Vec<u8>> {
+        entries
+            .iter()
+            .map(|entry| {
+                let mut written = Vec::new();
+                codec.write_entry(entry, &mut written);
+                written
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_manifest_written_is_held_as_it_reads() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let table = append_file(&catalog, &table, "test/1.parquet", 10).await;
+        let manifest_file = load_current_manifests(&table).await.remove(0);
+
+        let held = EncodedManifest::find(&manifest_file.manifest_path).unwrap();
+        let codec = held.build_codec().unwrap();
+        let held_entries: Vec<ManifestEntry> = held
+            .read_entries(&manifest_file)
+            .unwrap()
+            .iter()
+            .map(|entry| codec.decode(entry).unwrap())
+            .collect();
+
+        let read = table.manifest_reader().read(&manifest_file).await.unwrap();
+        let read_entries: Vec<ManifestEntry> = read
+            .entries()
+            .iter()
+            .map(|entry| entry.as_ref().clone())
+            .collect();
+        assert_eq!(held_entries, read_entries);
+    }
+
+    #[tokio::test]
+    async fn test_entries_of_a_manifest_not_held_are_encoded_from_its_file() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let table = append_file(&catalog, &table, "test/1.parquet", 10).await;
+        let manifest_file = load_current_manifests(&table).await.remove(0);
+        let codec = EntryCodec::of_table(&table, manifest_file.partition_spec_id).unwrap();
+        let held_entries = EncodedManifest::load_entries(&table, &manifest_file, &codec, false)
+            .await
+            .unwrap();
+        EncodedManifest::forget_under(table.metadata().location());
+
+        let loaded_entries = EncodedManifest::load_entries(&table, &manifest_file, &codec, false)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            write_entries(&codec, &loaded_entries),
+            write_entries(&codec, &held_entries)
+        );
+        assert!(EncodedManifest::find(&manifest_file.manifest_path).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_forgetting_a_directory_lets_go_of_its_manifests_and_no_other() {
+        let catalog = new_memory_catalog().await;
+        let forgotten = make_v2_minimal_table_in_catalog(&catalog).await;
+        let forgotten = append_file(&catalog, &forgotten, "test/1.parquet", 10).await;
+        let kept = make_v2_minimal_table_in_catalog(&catalog).await;
+        let kept = append_file(&catalog, &kept, "test/1.parquet", 10).await;
+
+        EncodedManifest::forget_under(forgotten.metadata().location());
+
+        let forgotten_manifest = load_current_manifests(&forgotten).await.remove(0);
+        let kept_manifest = load_current_manifests(&kept).await.remove(0);
+        assert!(EncodedManifest::find(&forgotten_manifest.manifest_path).is_none());
+        assert!(EncodedManifest::find(&kept_manifest.manifest_path).is_some());
+    }
 
     /// Append one file of `records` rows at `path`, without merging manifests.
     async fn append_file(catalog: &impl Catalog, table: &Table, path: &str, records: u64) -> Table {

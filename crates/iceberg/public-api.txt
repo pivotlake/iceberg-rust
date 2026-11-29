@@ -2023,6 +2023,32 @@ impl serde_core::ser::Serialize for iceberg::spec::Datum
 pub fn iceberg::spec::Datum::serialize<S: serde_core::ser::Serializer>(&self, serializer: S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::spec::Datum
 pub fn iceberg::spec::Datum::deserialize<D: serde_core::de::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+pub struct iceberg::spec::EncodedEntry
+impl iceberg::spec::EncodedEntry
+pub fn iceberg::spec::EncodedEntry::content_type(&self) -> iceberg::spec::DataContentType
+pub fn iceberg::spec::EncodedEntry::file_path(&self) -> &str
+pub fn iceberg::spec::EncodedEntry::file_sequence_number(&self) -> core::option::Option<i64>
+pub fn iceberg::spec::EncodedEntry::first_row_id(&self) -> core::option::Option<i64>
+pub fn iceberg::spec::EncodedEntry::is_alive(&self) -> bool
+pub fn iceberg::spec::EncodedEntry::partition(&self) -> &iceberg::spec::Struct
+pub fn iceberg::spec::EncodedEntry::record_count(&self) -> u64
+pub fn iceberg::spec::EncodedEntry::sequence_number(&self) -> core::option::Option<i64>
+pub fn iceberg::spec::EncodedEntry::snapshot_id(&self) -> core::option::Option<i64>
+pub fn iceberg::spec::EncodedEntry::status(&self) -> iceberg::spec::ManifestStatus
+impl core::clone::Clone for iceberg::spec::EncodedEntry
+pub fn iceberg::spec::EncodedEntry::clone(&self) -> iceberg::spec::EncodedEntry
+impl core::fmt::Debug for iceberg::spec::EncodedEntry
+pub fn iceberg::spec::EncodedEntry::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct iceberg::spec::EncodedManifest
+impl iceberg::spec::EncodedManifest
+pub fn iceberg::spec::EncodedManifest::build_codec(&self) -> iceberg::Result<iceberg::spec::EntryCodec>
+pub fn iceberg::spec::EncodedManifest::entries(&self) -> &[iceberg::spec::EncodedEntry]
+pub fn iceberg::spec::EncodedManifest::find(manifest_path: &str) -> core::option::Option<alloc::sync::Arc<iceberg::spec::EncodedManifest>>
+pub fn iceberg::spec::EncodedManifest::forget_under(directory: &str)
+pub fn iceberg::spec::EncodedManifest::metadata(&self) -> &iceberg::spec::ManifestMetadata
+pub fn iceberg::spec::EncodedManifest::read_entries(&self, manifest_file: &iceberg::spec::ManifestFile) -> iceberg::Result<alloc::vec::Vec<iceberg::spec::EncodedEntry>>
+impl core::fmt::Debug for iceberg::spec::EncodedManifest
+pub fn iceberg::spec::EncodedManifest::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::spec::EncryptedKey
 impl iceberg::spec::EncryptedKey
 pub fn iceberg::spec::EncryptedKey::encrypted_by_id(&self) -> core::option::Option<&str>
@@ -2043,6 +2069,11 @@ impl serde_core::ser::Serialize for iceberg::spec::EncryptedKey
 pub fn iceberg::spec::EncryptedKey::serialize<S>(&self, serializer: S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error> where S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::spec::EncryptedKey
 pub fn iceberg::spec::EncryptedKey::deserialize<D>(deserializer: D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
+pub struct iceberg::spec::EntryCodec
+impl iceberg::spec::EntryCodec
+pub fn iceberg::spec::EntryCodec::decode(&self, entry: &iceberg::spec::EncodedEntry) -> iceberg::Result<iceberg::spec::ManifestEntry>
+impl core::fmt::Debug for iceberg::spec::EntryCodec
+pub fn iceberg::spec::EntryCodec::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::spec::FieldSummary
 pub iceberg::spec::FieldSummary::contains_nan: core::option::Option<bool>
 pub iceberg::spec::FieldSummary::contains_null: bool

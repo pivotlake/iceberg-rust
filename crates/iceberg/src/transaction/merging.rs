@@ -24,6 +24,7 @@
 
 use std::cmp::Ordering as ValueOrdering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::stream::FuturesUnordered;
@@ -33,10 +34,11 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::io::OutputFile;
 use crate::spec::{
-    DataFile, DataFileFormat, Datum, FieldSummary, FormatVersion, Literal, Manifest,
-    ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus, ManifestWriter,
-    ManifestWriterBuilder, Operation, PartitionSpec, SchemaRef, SnapshotSummaryCollector,
-    StructType, Summary, TableProperties, Type, update_snapshot_summaries,
+    DataFile, DataFileFormat, Datum, EncodedEntry, EncodedManifest, EntryCodec, FieldSummary,
+    FormatVersion, Literal, Manifest, ManifestContentType, ManifestEntry, ManifestFile,
+    ManifestStatus, ManifestWriter, ManifestWriterBuilder, Operation, PartitionSpec, SchemaRef,
+    SnapshotSummaryCollector, StructType, Summary, TableProperties, Type,
+    update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -96,6 +98,11 @@ pub(crate) fn new_manifest_writer(
 /// the files to delete are said to be listed in are read first, and the
 /// others, in the order the manifest list has them, only when a file was not
 /// found where it was said to be.
+///
+/// A manifest is read as the bytes it stores its entries in, from the
+/// manifests this process holds when it is one of them
+/// ([`EncodedManifest`]), and the entries that survive are copied into the
+/// manifest that takes its place: only the entries removed are decoded.
 pub(crate) struct ManifestFilterManager {
     /// The files to delete, by path.
     deleted_files: HashMap<String, DeletedFile>,
@@ -209,25 +216,57 @@ impl ManifestFilterManager {
         // What takes the place of a manifest that lists a file to delete, by
         // the manifest's position: `None` when nothing is left to say about it.
         let mut filtered: HashMap<usize, Option<ManifestFile>> = HashMap::new();
+        // What encodes the entries of the manifests of each partition spec:
+        // none for a spec the table can write no manifest under.
+        let mut codecs: HashMap<i32, Option<Arc<EntryCodec>>> = HashMap::new();
         // The manifests being written, each with its position.
         let mut writes = FuturesUnordered::new();
         let read_and_start_writes = async {
             for candidates in [named, others] {
                 let reads: Vec<_> = candidates
                     .into_iter()
-                    .map(|position| read_candidate(table, &manifests[position], position))
+                    .map(|position| {
+                        let partition_spec_id = manifests[position].partition_spec_id;
+                        let codec = codecs
+                            .entry(partition_spec_id)
+                            .or_insert_with(|| {
+                                EntryCodec::of_table(table, partition_spec_id).map(Arc::new)
+                            })
+                            .clone();
+                        read_candidate(table, &manifests[position], position, codec)
+                    })
                     .collect();
                 let mut reads = stream::iter(reads).buffered(MANIFEST_READ_CONCURRENCY);
                 while found_paths.len() < self.deleted_files.len() {
-                    let Some((position, manifest)) = reads.next().await else {
+                    let Some((position, entries)) = reads.next().await else {
                         break;
                     };
                     let manifest_file = &manifests[position];
-                    let manifest = manifest?;
+                    let (entries, codec) = match entries? {
+                        CandidateEntries::Encoded(entries, codec) => (entries, codec),
+                        CandidateEntries::Decoded(manifest) => {
+                            let has_deletes = manifest.entries().iter().any(|e| {
+                                e.is_alive() && self.deleted_files.contains_key(e.file_path())
+                            });
+                            if !has_deletes {
+                                continue;
+                            }
+                            // After partition evolution, old manifests may
+                            // carry a non-default spec: the rewritten
+                            // manifest keeps the manifest's own spec, which
+                            // the table must still be able to write under.
+                            return Err(Error::new(
+                                ErrorKind::DataInvalid,
+                                format!(
+                                    "Manifest references unknown partition spec {}",
+                                    manifest_file.partition_spec_id
+                                ),
+                            ));
+                        }
+                    };
 
                     // Check whether this manifest contains any files we want to delete.
-                    let has_deletes = manifest
-                        .entries()
+                    let has_deletes = entries
                         .iter()
                         .any(|e| e.is_alive() && self.deleted_files.contains_key(e.file_path()));
 
@@ -256,44 +295,48 @@ impl ManifestFilterManager {
 
                     // Rewrite: keep surviving entries as EXISTING, and record the
                     // removed ones as DELETED so that the file they name can be
-                    // cleaned up when this snapshot expires.
-                    let mut surviving_entries: Vec<ManifestEntry> = Vec::new();
-                    let mut removed_entries: Vec<ManifestEntry> = Vec::new();
-                    for entry in manifest.entries() {
-                        if entry.is_alive() && self.deleted_files.contains_key(entry.file_path()) {
+                    // cleaned up when this snapshot expires. Either is carried
+                    // as the bytes it was read as.
+                    let mut surviving_entries: Vec<EncodedEntry> = Vec::new();
+                    let mut removed_entries: Vec<EncodedEntry> = Vec::new();
+                    for mut entry in entries {
+                        if !entry.is_alive() {
+                            // Already-deleted entries (status == Deleted) are dropped.
+                            continue;
+                        }
+                        if self.deleted_files.contains_key(entry.file_path()) {
                             // Record removal metrics.
                             found_paths.insert(entry.file_path().to_string());
                             removed_collector.remove_file(
-                                entry.data_file(),
+                                &codec.decode(&entry)?.data_file,
                                 schema.clone(),
                                 manifest_spec.clone(),
                             );
-                            removed_entries.push(entry.as_ref().clone());
-                        } else if entry.is_alive() {
+                            // The manifest writer stamps the removing snapshot
+                            // on the entry and keeps the file's own sequence
+                            // numbers, which is what an expiring reader needs
+                            // to attribute the removal.
+                            entry.status = ManifestStatus::Deleted;
+                            removed_entries.push(entry);
+                        } else {
                             // Surviving entry — re-emit as EXISTING with original ids preserved.
-                            let seq = entry.sequence_number().ok_or_else(|| {
-                                Error::new(
+                            if entry.sequence_number().is_none() {
+                                return Err(Error::new(
                                     ErrorKind::DataInvalid,
                                     format!(
                                         "Manifest entry for {} is missing sequence_number",
                                         entry.file_path()
                                     ),
-                                )
-                            })?;
-                            let existing = ManifestEntry::builder()
-                                .status(ManifestStatus::Existing)
-                                .snapshot_id(
-                                    entry
-                                        .snapshot_id()
-                                        .unwrap_or(manifest_file.added_snapshot_id),
-                                )
-                                .sequence_number(seq)
-                                .file_sequence_number_opt(entry.file_sequence_number)
-                                .data_file(entry.data_file().clone())
-                                .build();
-                            surviving_entries.push(existing);
+                                ));
+                            }
+                            entry.status = ManifestStatus::Existing;
+                            entry.snapshot_id = Some(
+                                entry
+                                    .snapshot_id()
+                                    .unwrap_or(manifest_file.added_snapshot_id),
+                            );
+                            surviving_entries.push(entry);
                         }
-                        // Already-deleted entries (status == Deleted) are dropped.
                     }
 
                     if surviving_entries.is_empty() && removed_entries.is_empty() {
@@ -322,15 +365,10 @@ impl ManifestFilterManager {
                         schema.clone(),
                         manifest_spec.as_ref().clone(),
                     )?;
-                    for entry in surviving_entries {
-                        writer.add_existing_entry(entry)?;
-                    }
-                    for entry in removed_entries {
-                        // `add_delete_entry` stamps the removing snapshot on the entry
-                        // and keeps the file's own sequence numbers, which is what an
-                        // expiring reader needs to attribute the removal.
-                        writer.add_delete_entry(entry)?;
-                    }
+                    writer.add_encoded_entries(
+                        surviving_entries.into_iter().chain(removed_entries),
+                        &codec,
+                    )?;
                     if writes.len() >= MANIFEST_READ_CONCURRENCY
                         && let Some((written_position, written)) = writes.next().await
                     {
@@ -411,15 +449,35 @@ fn start_manifest_write(
     async move { (position, write.await.and_then(|written| written)) }
 }
 
+/// The entries of a manifest being filtered.
+enum CandidateEntries {
+    /// As the bytes the manifest that takes its place is written from, with
+    /// what encoded them.
+    Encoded(Vec<EncodedEntry>, Arc<EntryCodec>),
+    /// Decoded, for a manifest the table can write no manifest in place of.
+    Decoded(Manifest),
+}
+
 /// Read `manifest_file`, the manifest at `position` of the manifests being
-/// filtered.
+/// filtered: its entries as `codec` lays them out, or the manifest decoded
+/// when the table has no codec for it.
 async fn read_candidate(
     table: &Table,
     manifest_file: &ManifestFile,
     position: usize,
-) -> (usize, Result<Manifest>) {
-    let manifest = table.manifest_reader().read(manifest_file).await;
-    (position, manifest)
+    codec: Option<Arc<EntryCodec>>,
+) -> (usize, Result<CandidateEntries>) {
+    let entries = match codec {
+        Some(codec) => EncodedManifest::load_entries(table, manifest_file, &codec, false)
+            .await
+            .map(|entries| CandidateEntries::Encoded(entries, codec)),
+        None => table
+            .manifest_reader()
+            .read(manifest_file)
+            .await
+            .map(CandidateEntries::Decoded),
+    };
+    (position, entries)
 }
 
 /// Whether a manifest with the partition summaries `summaries`, one for each
