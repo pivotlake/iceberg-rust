@@ -109,7 +109,7 @@ pub(crate) trait ManifestProcess: Send + Sync {
 
 pub(crate) struct SnapshotProducer<'a> {
     pub(crate) table: &'a Table,
-    snapshot_id: i64,
+    pub(crate) snapshot_id: i64,
     commit_uuid: Uuid,
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
@@ -141,7 +141,11 @@ impl<'a> SnapshotProducer<'a> {
             if data_file.content_type() != crate::spec::DataContentType::Data {
                 return Err(Error::new(
                     ErrorKind::DataInvalid,
-                    "Only data content type is allowed for fast append",
+                    format!(
+                        "Only data content type is allowed in added data files, but {} is {:?}",
+                        data_file.file_path,
+                        data_file.content_type()
+                    ),
                 ));
             }
             // Check if the data file partition spec id matches the table default partition spec id.
@@ -164,7 +168,21 @@ impl<'a> SnapshotProducer<'a> {
         let Some(current_snapshot) = self.table.metadata().current_snapshot() else {
             return Ok(());
         };
+        let manifest_list = self
+            .table
+            .manifest_list_reader(current_snapshot)
+            .load()
+            .await?;
+        self.validate_duplicate_files_among(manifest_list.entries())
+            .await
+    }
 
+    /// Reject an added file that one of `manifests`, the manifests the
+    /// table's current snapshot lists, already has a live entry for.
+    pub(crate) async fn validate_duplicate_files_among(
+        &self,
+        manifests: &[ManifestFile],
+    ) -> Result<()> {
         let new_files: HashSet<&str> = self
             .added_data_files
             .iter()
@@ -172,16 +190,11 @@ impl<'a> SnapshotProducer<'a> {
             .collect();
 
         let runtime = self.table.runtime();
-        let manifest_list = self
-            .table
-            .manifest_list_reader(current_snapshot)
-            .load()
-            .await?;
 
         let new_files_ref = &new_files;
-        let referenced_files: Vec<String> = manifest_list
-            .consume_entries()
-            .into_iter()
+        let referenced_files: Vec<String> = manifests
+            .iter()
+            .cloned()
             .map(|entry| {
                 let reader = self.table.manifest_reader();
                 runtime.io().spawn(async move { reader.read(&entry).await })
@@ -442,6 +455,43 @@ impl<'a> SnapshotProducer<'a> {
         snapshot_produce_operation: OP,
         process: MP,
     ) -> Result<ActionCommit> {
+        // Calling self.summary() before self.produce_manifests() is important because self.added_data_files
+        // will be set to an empty vec after self.produce_manifests() returns, resulting in an empty summary
+        // being generated.
+        let summary = self.summary(&snapshot_produce_operation).map_err(|err| {
+            Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.").with_source(err)
+        })?;
+
+        let new_manifests = self
+            .produce_manifests(&snapshot_produce_operation, &process)
+            .await?;
+
+        self.write_snapshot(new_manifests, summary).await
+    }
+
+    /// Commit a snapshot from externally produced manifests and summary.
+    ///
+    /// This is used by [`MergingSnapshotProducer`] which manages manifest
+    /// creation (including filtering deleted files) on its own and only needs
+    /// `SnapshotProducer` to write the manifest list, build the snapshot object,
+    /// and return the [`ActionCommit`].
+    pub(crate) async fn commit_with_manifests(
+        self,
+        manifests: Vec<ManifestFile>,
+        summary: Summary,
+    ) -> Result<ActionCommit> {
+        self.write_snapshot(manifests, summary).await
+    }
+
+    /// Writes the manifest list, builds the snapshot, and returns the [`ActionCommit`].
+    ///
+    /// This is the shared implementation used by both [`commit`] and
+    /// [`commit_with_manifests`].
+    async fn write_snapshot(
+        self,
+        manifests: Vec<ManifestFile>,
+        summary: Summary,
+    ) -> Result<ActionCommit> {
         let manifest_list_path = self.generate_manifest_list_file_path(0)?;
         let next_seq_num = self.table.metadata().next_sequence_number();
         let first_row_id = self.table.metadata().next_row_id();
@@ -479,18 +529,7 @@ impl<'a> SnapshotProducer<'a> {
             ),
         };
 
-        // Calling self.summary() before self.produce_manifests() is important because self.added_data_files
-        // will be set to an empty vec after self.produce_manifests() returns, resulting in an empty summary
-        // being generated.
-        let summary = self.summary(&snapshot_produce_operation).map_err(|err| {
-            Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.").with_source(err)
-        })?;
-
-        let new_manifests = self
-            .produce_manifests(&snapshot_produce_operation, &process)
-            .await?;
-
-        manifest_list_writer.add_manifests(new_manifests.into_iter())?;
+        manifest_list_writer.add_manifests(manifests.into_iter())?;
         let writer_next_row_id = manifest_list_writer.next_row_id();
         manifest_list_writer.close().await?;
 
