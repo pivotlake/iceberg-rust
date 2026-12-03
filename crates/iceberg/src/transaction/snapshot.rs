@@ -209,7 +209,21 @@ impl<'a> SnapshotProducer<'a> {
         let Some(current_snapshot) = self.table.metadata().current_snapshot() else {
             return Ok(());
         };
+        let manifest_list = self
+            .table
+            .manifest_list_reader(current_snapshot)
+            .load()
+            .await?;
+        self.validate_duplicate_files_among(manifest_list.entries())
+            .await
+    }
 
+    /// Reject an added file that one of `manifests`, the manifests the
+    /// table's current snapshot lists, already has a live entry for.
+    pub(crate) async fn validate_duplicate_files_among(
+        &self,
+        manifests: &[ManifestFile],
+    ) -> Result<()> {
         let new_files: HashSet<&str> = self
             .added_data_files
             .iter()
@@ -217,16 +231,11 @@ impl<'a> SnapshotProducer<'a> {
             .collect();
 
         let runtime = self.table.runtime();
-        let manifest_list = self
-            .table
-            .manifest_list_reader(current_snapshot)
-            .load()
-            .await?;
 
         let new_files_ref = &new_files;
-        let referenced_files: Vec<String> = manifest_list
-            .consume_entries()
-            .into_iter()
+        let referenced_files: Vec<String> = manifests
+            .iter()
+            .cloned()
             .map(|entry| {
                 let reader = self.table.manifest_reader();
                 runtime.io().spawn(async move { reader.read(&entry).await })

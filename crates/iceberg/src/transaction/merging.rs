@@ -26,6 +26,7 @@ use std::cmp::Ordering as ValueOrdering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use futures::stream::FuturesUnordered;
 use futures::{StreamExt, stream};
 use uuid::Uuid;
 
@@ -89,7 +90,9 @@ pub(crate) fn new_manifest_writer(
 /// partition of every file to delete, is kept as it is without being read.
 /// The others are read [`MANIFEST_READ_CONCURRENCY`] at a time until every
 /// file to delete has been found: a snapshot lists a live file in one
-/// manifest, so the manifests after that are kept unread too. The manifests
+/// manifest, so the manifests after that are kept unread too. A manifest that
+/// lists a file to delete is rewritten while the next ones are read, as many
+/// being written at a time. The manifests
 /// the files to delete are said to be listed in are read first, and the
 /// others, in the order the manifest list has them, only when a file was not
 /// found where it was said to be.
@@ -107,7 +110,7 @@ struct DeletedFile {
 }
 
 /// How many manifests [`ManifestFilterManager::filter_manifests`] reads at
-/// once.
+/// once, and how many it writes at once.
 const MANIFEST_READ_CONCURRENCY: usize = 32;
 
 impl ManifestFilterManager {
@@ -206,128 +209,156 @@ impl ManifestFilterManager {
         // What takes the place of a manifest that lists a file to delete, by
         // the manifest's position: `None` when nothing is left to say about it.
         let mut filtered: HashMap<usize, Option<ManifestFile>> = HashMap::new();
-        for candidates in [named, others] {
-            let reads: Vec<_> = candidates
-                .into_iter()
-                .map(|position| read_candidate(table, &manifests[position], position))
-                .collect();
-            let mut reads = stream::iter(reads).buffered(MANIFEST_READ_CONCURRENCY);
-            while found_paths.len() < self.deleted_files.len() {
-                let Some((position, manifest)) = reads.next().await else {
-                    break;
-                };
-                let manifest_file = &manifests[position];
-                let manifest = manifest?;
+        // The manifests being written, each with its position.
+        let mut writes = FuturesUnordered::new();
+        let read_and_start_writes = async {
+            for candidates in [named, others] {
+                let reads: Vec<_> = candidates
+                    .into_iter()
+                    .map(|position| read_candidate(table, &manifests[position], position))
+                    .collect();
+                let mut reads = stream::iter(reads).buffered(MANIFEST_READ_CONCURRENCY);
+                while found_paths.len() < self.deleted_files.len() {
+                    let Some((position, manifest)) = reads.next().await else {
+                        break;
+                    };
+                    let manifest_file = &manifests[position];
+                    let manifest = manifest?;
 
-                // Check whether this manifest contains any files we want to delete.
-                let has_deletes = manifest
-                    .entries()
-                    .iter()
-                    .any(|e| e.is_alive() && self.deleted_files.contains_key(e.file_path()));
+                    // Check whether this manifest contains any files we want to delete.
+                    let has_deletes = manifest
+                        .entries()
+                        .iter()
+                        .any(|e| e.is_alive() && self.deleted_files.contains_key(e.file_path()));
 
-                if !has_deletes {
-                    // Manifest is unaffected — pass through verbatim.
-                    continue;
-                }
+                    if !has_deletes {
+                        // Manifest is unaffected — pass through verbatim.
+                        continue;
+                    }
 
-                // Resolve the partition spec for this manifest. After partition
-                // evolution, old manifests may carry a non-default spec — we must
-                // use the manifest's own spec so the rewritten manifest stays valid.
-                let manifest_spec = table
-                    .metadata()
-                    .partition_spec_by_id(manifest_file.partition_spec_id)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::DataInvalid,
-                            format!(
-                                "Manifest references unknown partition spec {}",
-                                manifest_file.partition_spec_id
-                            ),
-                        )
-                    })?
-                    .clone();
-                let schema = table.metadata().current_schema().clone();
-
-                // Rewrite: keep surviving entries as EXISTING, and record the
-                // removed ones as DELETED so that the file they name can be
-                // cleaned up when this snapshot expires.
-                let mut surviving_entries: Vec<ManifestEntry> = Vec::new();
-                let mut removed_entries: Vec<ManifestEntry> = Vec::new();
-                for entry in manifest.entries() {
-                    if entry.is_alive() && self.deleted_files.contains_key(entry.file_path()) {
-                        // Record removal metrics.
-                        found_paths.insert(entry.file_path().to_string());
-                        removed_collector.remove_file(
-                            entry.data_file(),
-                            schema.clone(),
-                            manifest_spec.clone(),
-                        );
-                        removed_entries.push(entry.as_ref().clone());
-                    } else if entry.is_alive() {
-                        // Surviving entry — re-emit as EXISTING with original ids preserved.
-                        let seq = entry.sequence_number().ok_or_else(|| {
+                    // Resolve the partition spec for this manifest. After partition
+                    // evolution, old manifests may carry a non-default spec — we must
+                    // use the manifest's own spec so the rewritten manifest stays valid.
+                    let manifest_spec = table
+                        .metadata()
+                        .partition_spec_by_id(manifest_file.partition_spec_id)
+                        .ok_or_else(|| {
                             Error::new(
                                 ErrorKind::DataInvalid,
                                 format!(
-                                    "Manifest entry for {} is missing sequence_number",
-                                    entry.file_path()
+                                    "Manifest references unknown partition spec {}",
+                                    manifest_file.partition_spec_id
                                 ),
                             )
-                        })?;
-                        let existing = ManifestEntry::builder()
-                            .status(ManifestStatus::Existing)
-                            .snapshot_id(
-                                entry
-                                    .snapshot_id()
-                                    .unwrap_or(manifest_file.added_snapshot_id),
-                            )
-                            .sequence_number(seq)
-                            .file_sequence_number_opt(entry.file_sequence_number)
-                            .data_file(entry.data_file().clone())
-                            .build();
-                        surviving_entries.push(existing);
+                        })?
+                        .clone();
+                    let schema = table.metadata().current_schema().clone();
+
+                    // Rewrite: keep surviving entries as EXISTING, and record the
+                    // removed ones as DELETED so that the file they name can be
+                    // cleaned up when this snapshot expires.
+                    let mut surviving_entries: Vec<ManifestEntry> = Vec::new();
+                    let mut removed_entries: Vec<ManifestEntry> = Vec::new();
+                    for entry in manifest.entries() {
+                        if entry.is_alive() && self.deleted_files.contains_key(entry.file_path()) {
+                            // Record removal metrics.
+                            found_paths.insert(entry.file_path().to_string());
+                            removed_collector.remove_file(
+                                entry.data_file(),
+                                schema.clone(),
+                                manifest_spec.clone(),
+                            );
+                            removed_entries.push(entry.as_ref().clone());
+                        } else if entry.is_alive() {
+                            // Surviving entry — re-emit as EXISTING with original ids preserved.
+                            let seq = entry.sequence_number().ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::DataInvalid,
+                                    format!(
+                                        "Manifest entry for {} is missing sequence_number",
+                                        entry.file_path()
+                                    ),
+                                )
+                            })?;
+                            let existing = ManifestEntry::builder()
+                                .status(ManifestStatus::Existing)
+                                .snapshot_id(
+                                    entry
+                                        .snapshot_id()
+                                        .unwrap_or(manifest_file.added_snapshot_id),
+                                )
+                                .sequence_number(seq)
+                                .file_sequence_number_opt(entry.file_sequence_number)
+                                .data_file(entry.data_file().clone())
+                                .build();
+                            surviving_entries.push(existing);
+                        }
+                        // Already-deleted entries (status == Deleted) are dropped.
                     }
-                    // Already-deleted entries (status == Deleted) are dropped.
-                }
 
-                if surviving_entries.is_empty() && removed_entries.is_empty() {
-                    // Nothing left to say about this manifest — omit entirely.
-                    filtered.insert(position, None);
-                    continue;
-                }
+                    if surviving_entries.is_empty() && removed_entries.is_empty() {
+                        // Nothing left to say about this manifest — omit entirely.
+                        filtered.insert(position, None);
+                        continue;
+                    }
 
-                // Write the filtered manifest using the manifest's own partition spec.
-                let new_manifest_path = format!(
-                    "{}/{}-m{}.{}",
-                    table.metadata().metadata_location()?,
-                    commit_uuid,
-                    manifest_counter.fetch_add(1, Ordering::Relaxed),
-                    DataFileFormat::Avro,
-                );
-                let output_file =
-                    written_files.new_manifest_output(table.file_io(), new_manifest_path)?;
-                // Use the current snapshot_id so that the manifest list writer
-                // can assign sequence numbers to this rewritten manifest.
-                let mut writer = new_manifest_writer(
-                    table,
-                    output_file,
-                    Some(snapshot_id),
-                    ManifestContentType::Data,
-                    schema.clone(),
-                    manifest_spec.as_ref().clone(),
-                )?;
-                for entry in surviving_entries {
-                    writer.add_existing_entry(entry)?;
+                    // Write the filtered manifest using the manifest's own partition spec.
+                    let new_manifest_path = format!(
+                        "{}/{}-m{}.{}",
+                        table.metadata().metadata_location()?,
+                        commit_uuid,
+                        manifest_counter.fetch_add(1, Ordering::Relaxed),
+                        DataFileFormat::Avro,
+                    );
+                    let output_file =
+                        written_files.new_manifest_output(table.file_io(), new_manifest_path)?;
+                    // Use the current snapshot_id so that the manifest list writer
+                    // can assign sequence numbers to this rewritten manifest.
+                    let mut writer = new_manifest_writer(
+                        table,
+                        output_file,
+                        Some(snapshot_id),
+                        ManifestContentType::Data,
+                        schema.clone(),
+                        manifest_spec.as_ref().clone(),
+                    )?;
+                    for entry in surviving_entries {
+                        writer.add_existing_entry(entry)?;
+                    }
+                    for entry in removed_entries {
+                        // `add_delete_entry` stamps the removing snapshot on the entry
+                        // and keeps the file's own sequence numbers, which is what an
+                        // expiring reader needs to attribute the removal.
+                        writer.add_delete_entry(entry)?;
+                    }
+                    if writes.len() >= MANIFEST_READ_CONCURRENCY
+                        && let Some((written_position, written)) = writes.next().await
+                    {
+                        filtered.insert(written_position, Some(written?));
+                    }
+                    writes.push(start_manifest_write(table, writer, position));
                 }
-                for entry in removed_entries {
-                    // `add_delete_entry` stamps the removing snapshot on the entry
-                    // and keeps the file's own sequence numbers, which is what an
-                    // expiring reader needs to attribute the removal.
-                    writer.add_delete_entry(entry)?;
-                }
-                let new_manifest = writer.write_manifest_file().await?;
-                filtered.insert(position, Some(new_manifest));
             }
+            Ok::<(), Error>(())
+        };
+        let read_outcome = read_and_start_writes.await;
+        // Every write that started is waited for, also after a failure, so
+        // that none is still under way when the caller goes on to delete what
+        // the attempt wrote.
+        let mut write_failure = None;
+        while let Some((position, written)) = writes.next().await {
+            match written {
+                Ok(manifest_file) => {
+                    filtered.insert(position, Some(manifest_file));
+                }
+                Err(error) => {
+                    write_failure.get_or_insert(error);
+                }
+            }
+        }
+        read_outcome?;
+        if let Some(error) = write_failure {
+            return Err(error);
         }
 
         let result: Vec<ManifestFile> = manifests
@@ -362,6 +393,22 @@ impl ManifestFilterManager {
 
         Ok((result, removed_collector))
     }
+}
+
+/// Start writing the manifest `writer` holds the entries of, which takes the
+/// place of the manifest at `position` of the manifests being filtered. The
+/// write runs on the table's runtime from now on, whether or not what is
+/// returned is polled, and is over when that resolves.
+fn start_manifest_write(
+    table: &Table,
+    writer: ManifestWriter,
+    position: usize,
+) -> impl Future<Output = (usize, Result<ManifestFile>)> + use<> {
+    let write = table
+        .runtime()
+        .io()
+        .spawn(async move { writer.write_manifest_file().await });
+    async move { (position, write.await.and_then(|written| written)) }
 }
 
 /// Read `manifest_file`, the manifest at `position` of the manifests being
@@ -510,11 +557,13 @@ impl MergingSnapshotProducer {
         Ok(())
     }
 
-    /// Produce manifests, compute summary, and commit a new snapshot. Every
+    /// Produce manifests, compute summary, and commit a new snapshot on top
+    /// of the table's current one, which lists `current_manifests`. Every
     /// manifest and the manifest list written is recorded in `written_files`.
     pub(crate) async fn commit_snapshot(
         &self,
         table: &Table,
+        current_manifests: &[ManifestFile],
         written_files: &WrittenFiles,
     ) -> Result<ActionCommit> {
         self.validate_data_sequence_number(table)?;
@@ -530,24 +579,19 @@ impl MergingSnapshotProducer {
         );
         snapshot_producer.validate_added_data_files()?;
         if self.check_duplicate {
-            snapshot_producer.validate_duplicate_files().await?;
+            snapshot_producer
+                .validate_duplicate_files_among(current_manifests)
+                .await?;
         }
         let snapshot_id = snapshot_producer.snapshot_id;
 
-        // 1. Load existing manifests from the current snapshot.
-        let existing_manifests = match table.metadata().current_snapshot() {
-            Some(snapshot) => {
-                let manifest_list = table.manifest_list_reader(snapshot).load().await?;
-                manifest_list
-                    .entries()
-                    .iter()
-                    // Java's third arm is the new snapshot's id, which no existing manifest has.
-                    .filter(|e| e.has_added_files() || e.has_existing_files())
-                    .cloned()
-                    .collect()
-            }
-            None => Vec::new(),
-        };
+        // 1. Keep the manifests of the current snapshot that still list a file.
+        let existing_manifests: Vec<ManifestFile> = current_manifests
+            .iter()
+            // Java's third arm is the new snapshot's id, which no existing manifest has.
+            .filter(|e| e.has_added_files() || e.has_existing_files())
+            .cloned()
+            .collect();
 
         // 2. Filter existing manifests — remove deleted file entries.
         let (mut filtered_manifests, removed_collector) = self

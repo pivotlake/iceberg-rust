@@ -29,7 +29,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::error::Result;
-use crate::spec::{DataFile, ManifestContentType, Operation};
+use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation};
 use crate::table::Table;
 use crate::transaction::merging::MergingSnapshotProducer;
 use crate::transaction::written_files::WrittenFiles;
@@ -76,6 +76,9 @@ pub struct RewriteFilesAction {
     /// The snapshot the rewrite was planned against, if the table had one.
     /// Deletes newer than it fail the commit.
     starting_snapshot_id: Option<i64>,
+    /// The manifests the starting snapshot lists, when the caller handed
+    /// them over.
+    starting_manifests: Option<Arc<[ManifestFile]>>,
 }
 
 impl RewriteFilesAction {
@@ -83,6 +86,7 @@ impl RewriteFilesAction {
         Self {
             producer: MergingSnapshotProducer::new(Operation::Replace),
             starting_snapshot_id,
+            starting_manifests: None,
         }
     }
 
@@ -161,6 +165,41 @@ impl RewriteFilesAction {
         self
     }
 
+    /// Hand over the manifest list of the snapshot the rewrite was planned
+    /// against, the table's current one when this action was created:
+    /// `manifests` are its entries, in the order the new snapshot is to
+    /// carry the ones the rewrite leaves as they are. An entry that counts
+    /// no added and no existing file may be left out: no commit carries it.
+    ///
+    /// A commit on top of that snapshot then reads no manifest list. Without
+    /// this, and when the table has moved on to another snapshot by the time
+    /// of the commit, the commit reads the manifest list of the snapshot it
+    /// is made on, once.
+    pub fn with_starting_manifest_list(
+        mut self,
+        manifests: impl IntoIterator<Item = ManifestFile>,
+    ) -> Self {
+        self.starting_manifests = Some(manifests.into_iter().collect());
+        self
+    }
+
+    /// The manifests the current snapshot of `table` lists: the ones handed
+    /// over when that is the snapshot the rewrite was planned against, else
+    /// read from the table's manifest list. None for a table without a
+    /// snapshot.
+    async fn load_current_manifests(&self, table: &Table) -> Result<Arc<[ManifestFile]>> {
+        let Some(current_snapshot) = table.metadata().current_snapshot() else {
+            return Ok(Arc::default());
+        };
+        if let Some(starting_manifests) = &self.starting_manifests
+            && self.starting_snapshot_id == Some(current_snapshot.snapshot_id())
+        {
+            return Ok(Arc::clone(starting_manifests));
+        }
+        let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
+        Ok(manifest_list.entries().into())
+    }
+
     fn validate(&self) -> Result<()> {
         if !self.producer.has_deleted_data_files() {
             return Err(Error::new(
@@ -184,12 +223,19 @@ impl RewriteFilesAction {
     /// `validateNoNewDeletesForDataFiles`. Until that exists here the commit
     /// fails closed, because a rewritten file carries the deletes of the files
     /// it replaces only if nothing was deleted from them in the meantime.
-    async fn validate_no_new_deletes(&self, table: &Table) -> Result<()> {
+    ///
+    /// `current_manifests` are the manifests the table's current snapshot
+    /// lists.
+    fn validate_no_new_deletes(
+        &self,
+        table: &Table,
+        current_manifests: &[ManifestFile],
+    ) -> Result<()> {
         // Nothing has been committed, so there is nothing to conflict with.
         // The filter rejects the rewrite for its missing sources instead.
-        let Some(current_snapshot) = table.metadata().current_snapshot() else {
+        if table.metadata().current_snapshot().is_none() {
             return Ok(());
-        };
+        }
         // The rewrite was planned against a table without a snapshot, so every
         // snapshot it has now, deletes included, landed after that.
         let Some(starting_snapshot_id) = self.starting_snapshot_id else {
@@ -210,8 +256,7 @@ impl RewriteFilesAction {
         };
         let starting_sequence_number = starting_snapshot.sequence_number();
 
-        let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
-        let conflict = manifest_list.entries().iter().find(|entry| {
+        let conflict = current_manifests.iter().find(|entry| {
             entry.content == ManifestContentType::Deletes
                 && entry.sequence_number > starting_sequence_number
         });
@@ -242,19 +287,28 @@ impl TransactionAction for RewriteFilesAction {
         written_files: &WrittenFiles,
     ) -> Result<ActionCommit> {
         self.validate()?;
-        self.validate_no_new_deletes(table).await?;
-        self.producer.commit_snapshot(table, written_files).await
+        let current_manifests = self.load_current_manifests(table).await?;
+        self.validate_no_new_deletes(table, &current_manifests)?;
+        self.producer
+            .commit_snapshot(table, &current_manifests, written_files)
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
     use uuid::Uuid;
 
     use super::*;
+    use crate::io::{
+        FileIO, FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
+        StorageConfig, StorageFactory,
+    };
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
@@ -1933,5 +1987,312 @@ mod tests {
 
         let entries = load_current_entries(&table).await;
         assert_eq!(collect_live_paths(&entries), ["test/2.parquet"]);
+    }
+
+    /// A storage that reads and writes through the file IO of a table and
+    /// records the path of every read and of every write, failing the write
+    /// it is told to.
+    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+    struct RecordingStorage {
+        #[serde(skip)]
+        file_io: Option<FileIO>,
+        #[serde(skip)]
+        read_paths: Arc<Mutex<Vec<String>>>,
+        #[serde(skip)]
+        written_paths: Arc<Mutex<Vec<String>>>,
+        /// Which write fails, counting from one, if any.
+        #[serde(skip)]
+        failing_write_number: Option<usize>,
+    }
+
+    impl RecordingStorage {
+        fn file_io(&self) -> &FileIO {
+            self.file_io.as_ref().unwrap()
+        }
+
+        fn record_read(&self, path: &str) {
+            self.read_paths.lock().unwrap().push(path.to_string());
+        }
+
+        fn record_write(&self, path: &str) -> Result<()> {
+            let mut written_paths = self.written_paths.lock().unwrap();
+            written_paths.push(path.to_string());
+            if self.failing_write_number == Some(written_paths.len()) {
+                return Err(Error::new(
+                    ErrorKind::Unexpected,
+                    format!("the write of {path} was made to fail"),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    #[typetag::serde]
+    impl Storage for RecordingStorage {
+        async fn exists(&self, path: &str) -> Result<bool> {
+            self.file_io().exists(path).await
+        }
+
+        async fn metadata(&self, path: &str) -> Result<FileMetadata> {
+            self.file_io().new_input(path)?.metadata().await
+        }
+
+        async fn read(&self, path: &str) -> Result<Bytes> {
+            self.record_read(path);
+            self.file_io().new_input(path)?.read().await
+        }
+
+        async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
+            self.record_read(path);
+            self.file_io().new_input(path)?.reader().await
+        }
+
+        async fn write(&self, path: &str, bs: Bytes) -> Result<()> {
+            self.record_write(path)?;
+            self.file_io().new_output(path)?.write(bs).await
+        }
+
+        async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
+            self.record_write(path)?;
+            self.file_io().new_output(path)?.writer().await
+        }
+
+        async fn delete(&self, path: &str) -> Result<()> {
+            self.file_io().delete(path).await
+        }
+
+        async fn delete_prefix(&self, path: &str) -> Result<()> {
+            self.file_io().delete_prefix(path).await
+        }
+
+        async fn delete_stream(&self, paths: BoxStream<'static, String>) -> Result<()> {
+            self.file_io().delete_stream(paths).await
+        }
+
+        fn new_input(&self, path: &str) -> Result<InputFile> {
+            Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+        }
+
+        fn new_output(&self, path: &str) -> Result<OutputFile> {
+            Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+        }
+    }
+
+    #[typetag::serde]
+    impl StorageFactory for RecordingStorage {
+        fn build(&self, _config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    /// `table` reading its files through a storage that records the path of
+    /// every read, and the paths it records.
+    fn record_reads(table: &Table) -> (Table, Arc<Mutex<Vec<String>>>) {
+        let storage = RecordingStorage {
+            file_io: Some(table.file_io().clone()),
+            ..Default::default()
+        };
+        let read_paths = Arc::clone(&storage.read_paths);
+        let file_io = FileIOBuilder::new(Arc::new(storage)).build();
+        (table.clone().with_file_io(file_io), read_paths)
+    }
+
+    /// `table` writing its files through a storage that fails the write
+    /// numbered `failing_write_number`, counting from one, and the paths of
+    /// the writes it was asked for.
+    fn fail_write(table: &Table, failing_write_number: usize) -> (Table, Arc<Mutex<Vec<String>>>) {
+        let storage = RecordingStorage {
+            file_io: Some(table.file_io().clone()),
+            failing_write_number: Some(failing_write_number),
+            ..Default::default()
+        };
+        let written_paths = Arc::clone(&storage.written_paths);
+        let file_io = FileIOBuilder::new(Arc::new(storage)).build();
+        (table.clone().with_file_io(file_io), written_paths)
+    }
+
+    /// How many of the reads at `read_paths` were of the manifest list of the
+    /// current snapshot of `table`.
+    fn count_manifest_list_reads(read_paths: &Mutex<Vec<String>>, table: &Table) -> usize {
+        let manifest_list = table.metadata().current_snapshot().unwrap().manifest_list();
+        let read_paths = read_paths.lock().unwrap();
+        read_paths
+            .iter()
+            .filter(|path| path.as_str() == manifest_list)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_given_its_manifest_list_reads_none() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone()]).await;
+        let manifests = load_current_manifests(&table).await;
+        let (table, read_paths) = record_reads(&table);
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .rewrite_files()
+            .with_starting_manifest_list(manifests)
+            .delete_file(f1)
+            .add_file(f2);
+        let committed = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        assert_eq!(count_manifest_list_reads(&read_paths, &table), 0);
+        let entries = load_current_entries(&committed).await;
+        assert_eq!(collect_live_paths(&entries), ["test/2.parquet"]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_given_the_manifest_list_of_an_earlier_snapshot_commits_on_the_current_one()
+     {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let f3 = make_data_file(&table, "test/3.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone()]).await;
+        let earlier_manifests = load_current_manifests(&table).await;
+        let tx = Transaction::new(&table);
+        let action = tx
+            .rewrite_files()
+            .with_starting_manifest_list(earlier_manifests)
+            .delete_file(f1)
+            .add_file(f3);
+        let tx = action.apply(tx).unwrap();
+        append_files(&catalog, &table, vec![f2]).await;
+
+        let committed = tx.commit(&catalog).await.unwrap();
+
+        let entries = load_current_entries(&committed).await;
+        let mut live_paths = collect_live_paths(&entries);
+        live_paths.sort();
+        assert_eq!(live_paths, ["test/2.parquet", "test/3.parquet"]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_without_its_manifest_list_reads_it_once() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone()]).await;
+        let (table, read_paths) = record_reads(&table);
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .rewrite_files()
+            .with_check_duplicate(false)
+            .delete_file(f1)
+            .add_file(f2);
+        action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        assert_eq!(count_manifest_list_reads(&read_paths, &table), 1);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_checking_duplicates_reads_its_manifest_list_once() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let f1 = make_data_file(&table, "test/1.parquet", 10, 100);
+        let f2 = make_data_file(&table, "test/2.parquet", 10, 100);
+        let table = append_files(&catalog, &table, vec![f1.clone()]).await;
+        let (table, read_paths) = record_reads(&table);
+
+        let tx = Transaction::new(&table);
+        let action = tx
+            .rewrite_files()
+            .with_check_duplicate(true)
+            .delete_file(f1)
+            .add_file(f2);
+        action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        assert_eq!(count_manifest_list_reads(&read_paths, &table), 1);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_rewrites_every_manifest_that_lists_a_removed_file() {
+        let catalog = new_memory_catalog().await;
+        let mut table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let mut removed_files = Vec::new();
+        for manifest_number in 0..3 {
+            let kept = make_data_file(&table, &format!("kept/{manifest_number}.parquet"), 10, 100);
+            let removed = make_data_file(
+                &table,
+                &format!("removed/{manifest_number}.parquet"),
+                10,
+                100,
+            );
+            table = append_files(&catalog, &table, vec![kept, removed.clone()]).await;
+            removed_files.push(removed);
+        }
+        let manifests_before = load_current_manifests(&table).await;
+        let added = make_data_file(&table, "added.parquet", 30, 300);
+
+        let tx = Transaction::new(&table);
+        let mut action = tx.rewrite_files().add_file(added);
+        for removed in removed_files {
+            action = action.delete_file(removed);
+        }
+        let table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+
+        let manifests = load_current_manifests(&table).await;
+        assert_eq!(manifests.len(), 4);
+        assert!(
+            manifests_before
+                .iter()
+                .all(|manifest| !manifests.contains(manifest))
+        );
+        let entries = load_current_entries(&table).await;
+        let mut live_paths = collect_live_paths(&entries);
+        live_paths.sort();
+        assert_eq!(live_paths, [
+            "added.parquet",
+            "kept/0.parquet",
+            "kept/1.parquet",
+            "kept/2.parquet"
+        ]);
+    }
+
+    #[tokio::test]
+    async fn test_rewrite_files_whose_manifest_write_fails_leaves_no_manifest_behind() {
+        let catalog = new_memory_catalog().await;
+        let mut table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let mut removed_files = Vec::new();
+        for manifest_number in 0..3 {
+            let kept = make_data_file(&table, &format!("kept/{manifest_number}.parquet"), 10, 100);
+            let removed = make_data_file(
+                &table,
+                &format!("removed/{manifest_number}.parquet"),
+                10,
+                100,
+            );
+            table = append_files(&catalog, &table, vec![kept, removed.clone()]).await;
+            removed_files.push(removed);
+        }
+        let added = make_data_file(&table, "added.parquet", 30, 300);
+        let (table, written_paths) = fail_write(&table, 2);
+
+        let tx = Transaction::new(&table);
+        let mut action = tx.rewrite_files().add_file(added);
+        for removed in removed_files {
+            action = action.delete_file(removed);
+        }
+        let error = action
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::Unexpected);
+        let written_paths = written_paths.lock().unwrap().clone();
+        assert_eq!(written_paths.len(), 3);
+        for path in written_paths {
+            assert!(!table.file_io().exists(&path).await.unwrap());
+        }
     }
 }

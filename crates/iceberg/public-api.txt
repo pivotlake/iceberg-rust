@@ -3307,6 +3307,7 @@ pub fn iceberg::transaction::RewriteFilesAction::delete_file(self, file: iceberg
 pub fn iceberg::transaction::RewriteFilesAction::delete_file_listed_in(self, file: iceberg::spec::DataFile, manifest_path: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn iceberg::transaction::RewriteFilesAction::with_check_duplicate(self, v: bool) -> Self
 pub fn iceberg::transaction::RewriteFilesAction::with_manifest_merge(self, v: bool) -> Self
+pub fn iceberg::transaction::RewriteFilesAction::with_starting_manifest_list(self, manifests: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::ManifestFile>) -> Self
 pub struct iceberg::transaction::Transaction
 impl iceberg::transaction::Transaction
 pub async fn iceberg::transaction::Transaction::commit(self, catalog: &dyn iceberg::Catalog) -> iceberg::Result<iceberg::table::Table>
