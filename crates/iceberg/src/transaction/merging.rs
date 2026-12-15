@@ -257,7 +257,10 @@ impl ManifestFilterManager {
                             )
                         })?
                         .clone();
-                    let schema = table.metadata().current_schema().clone();
+                    // The original schema describes the tuple and the bounds
+                    // in these entries. The current schema may have widened
+                    // a partition column or dropped it with an older spec.
+                    let schema = manifest.metadata().schema().clone();
 
                     // Rewrite: keep surviving entries as EXISTING, and record the
                     // removed ones as DELETED so that the file they name can be

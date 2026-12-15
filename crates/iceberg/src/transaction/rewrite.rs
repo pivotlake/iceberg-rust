@@ -1339,6 +1339,45 @@ mod tests {
         (table, old_snapshot, [old_1, old_2, new_1])
     }
 
+    #[tokio::test]
+    async fn test_delete_files_after_dropping_the_old_partition_column() {
+        let catalog = new_memory_catalog().await;
+        let table = make_identity_ts_table(&catalog, FormatVersion::V3).await;
+        let old = make_file_in_spec("old", 10, 0, Literal::timestamptz(TS_MORNING));
+        let keep = make_file_in_spec("keep", 1, 0, Literal::timestamptz(TS_EVENING));
+        let table = append_files(&catalog, &table, vec![old.clone(), keep]).await;
+        let commit = TableCommit::builder()
+            .ident(table.identifier().clone())
+            .requirements(vec![])
+            .updates(vec![
+                TableUpdate::AddSpec {
+                    spec: UnboundPartitionSpec::builder().build(),
+                },
+                TableUpdate::SetDefaultSpec { spec_id: -1 },
+            ])
+            .build();
+        let table = catalog.update_table(commit).await.unwrap();
+        let tx = Transaction::new(&table);
+        let tx = tx.update_schema().delete_column("ts").apply(tx).unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+
+        let tx = Transaction::new(&table);
+        let tx = tx.delete_files().delete_file(old).apply(tx).unwrap();
+        let committed = tx.commit(&catalog).await.unwrap();
+
+        assert!(
+            committed
+                .metadata()
+                .current_schema()
+                .field_by_name("ts")
+                .is_none()
+        );
+        assert_eq!(live_files_by_manifest_spec(&committed).await, [(
+            "keep".to_string(),
+            0
+        )]);
+    }
+
     /// Compacting one old-spec file keeps the other in a manifest written under
     /// spec 0: its entry, partition value and the manifest's partition summary
     /// are still those of `identity(ts)`, not re-encoded under `day(ts)`.
