@@ -24,6 +24,7 @@
 
 use std::cmp::Ordering as ValueOrdering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::stream::FuturesUnordered;
@@ -461,6 +462,27 @@ fn may_hold_partition(
             !is_beyond(&summary.lower_bound, ValueOrdering::Less)
                 && !is_beyond(&summary.upper_bound, ValueOrdering::Greater)
         })
+}
+
+/// The manifests the current snapshot of `table` lists: `starting_manifests`,
+/// the ones the snapshot `starting_snapshot_id` lists, when they were handed
+/// over and that snapshot still is the current one, else read from the
+/// table's manifest list. None for a table without a snapshot.
+pub(crate) async fn load_current_manifests(
+    table: &Table,
+    starting_snapshot_id: Option<i64>,
+    starting_manifests: Option<&Arc<[ManifestFile]>>,
+) -> Result<Arc<[ManifestFile]>> {
+    let Some(current_snapshot) = table.metadata().current_snapshot() else {
+        return Ok(Arc::default());
+    };
+    if let Some(starting_manifests) = starting_manifests
+        && starting_snapshot_id == Some(current_snapshot.snapshot_id())
+    {
+        return Ok(Arc::clone(starting_manifests));
+    }
+    let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
+    Ok(manifest_list.entries().into())
 }
 
 /// Shared engine for operations that both add and remove data files.

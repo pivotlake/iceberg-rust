@@ -54,6 +54,7 @@ mod action;
 
 pub use action::*;
 mod append;
+mod delete_files;
 mod expire_snapshots;
 mod manifest_merge;
 mod merging;
@@ -79,6 +80,7 @@ use crate::spec::TableProperties;
 use crate::table::Table;
 use crate::transaction::action::BoxedTransactionAction;
 pub use crate::transaction::append::FastAppendAction;
+pub use crate::transaction::delete_files::DeleteFilesAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::rewrite::RewriteFilesAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
@@ -171,6 +173,15 @@ impl Transaction {
     /// [`Operation::Replace`](crate::spec::Operation::Replace).
     pub fn rewrite_files(&self) -> RewriteFilesAction {
         RewriteFilesAction::new(self.table.metadata().current_snapshot_id())
+    }
+
+    /// Creates a delete files action.
+    ///
+    /// This action removes a set of data files, and with them their rows,
+    /// and adds none. The resulting snapshot uses
+    /// [`Operation::Delete`](crate::spec::Operation::Delete).
+    pub fn delete_files(&self) -> DeleteFilesAction {
+        DeleteFilesAction::new(self.table.metadata().current_snapshot_id())
     }
 
     /// Creates replace sort order action.

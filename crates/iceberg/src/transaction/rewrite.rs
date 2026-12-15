@@ -31,7 +31,7 @@ use async_trait::async_trait;
 use crate::error::Result;
 use crate::spec::{DataFile, ManifestContentType, ManifestFile, Operation};
 use crate::table::Table;
-use crate::transaction::merging::MergingSnapshotProducer;
+use crate::transaction::merging::{MergingSnapshotProducer, load_current_manifests};
 use crate::transaction::written_files::WrittenFiles;
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
@@ -183,23 +183,6 @@ impl RewriteFilesAction {
         self
     }
 
-    /// The manifests the current snapshot of `table` lists: the ones handed
-    /// over when that is the snapshot the rewrite was planned against, else
-    /// read from the table's manifest list. None for a table without a
-    /// snapshot.
-    async fn load_current_manifests(&self, table: &Table) -> Result<Arc<[ManifestFile]>> {
-        let Some(current_snapshot) = table.metadata().current_snapshot() else {
-            return Ok(Arc::default());
-        };
-        if let Some(starting_manifests) = &self.starting_manifests
-            && self.starting_snapshot_id == Some(current_snapshot.snapshot_id())
-        {
-            return Ok(Arc::clone(starting_manifests));
-        }
-        let manifest_list = table.manifest_list_reader(current_snapshot).load().await?;
-        Ok(manifest_list.entries().into())
-    }
-
     fn validate(&self) -> Result<()> {
         if !self.producer.has_deleted_data_files() {
             return Err(Error::new(
@@ -287,7 +270,12 @@ impl TransactionAction for RewriteFilesAction {
         written_files: &WrittenFiles,
     ) -> Result<ActionCommit> {
         self.validate()?;
-        let current_manifests = self.load_current_manifests(table).await?;
+        let current_manifests = load_current_manifests(
+            table,
+            self.starting_snapshot_id,
+            self.starting_manifests.as_ref(),
+        )
+        .await?;
         self.validate_no_new_deletes(table, &current_manifests)?;
         self.producer
             .commit_snapshot(table, &current_manifests, written_files)
