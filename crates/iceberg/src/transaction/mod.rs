@@ -168,7 +168,7 @@ impl Transaction {
     ///
     /// This action replaces a set of data files with a new set while keeping
     /// the logical table contents unchanged. The resulting snapshot uses
-    /// [`Operation::Replace`](crate::spec::Operation::Replace).
+    /// [`Operation::Replace`].
     pub fn rewrite_files(&self) -> RewriteFilesAction {
         RewriteFilesAction::new(
             self.table.metadata().current_snapshot_id(),
