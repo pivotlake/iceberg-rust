@@ -85,7 +85,8 @@ pub(crate) fn new_manifest_writer(
 /// manifests so that deleted entries are dropped and surviving entries are
 /// re-emitted with [`ManifestStatus::Existing`].
 ///
-/// Only the manifests that may list a file to delete are read: a manifest of
+/// A delete also checks delete manifests for entries referencing the files
+/// being removed. Of the data manifests, only possible matches are read: one of
 /// another partition spec, or whose partition summaries rule out the
 /// partition of every file to delete, is kept as it is without being read.
 /// The others are read [`MANIFEST_READ_CONCURRENCY`] at a time until every
@@ -99,7 +100,7 @@ pub(crate) fn new_manifest_writer(
 pub(crate) struct ManifestFilterManager {
     /// The files to delete, by path.
     deleted_files: HashMap<String, DeletedFile>,
-    fail_missing_delete_paths: bool,
+    remove_references: bool,
 }
 
 /// A file to delete.
@@ -114,10 +115,10 @@ struct DeletedFile {
 const MANIFEST_READ_CONCURRENCY: usize = 32;
 
 impl ManifestFilterManager {
-    pub(crate) fn new(fail_missing_delete_paths: bool) -> Self {
+    fn new(remove_references: bool) -> Self {
         Self {
             deleted_files: HashMap::new(),
-            fail_missing_delete_paths,
+            remove_references,
         }
     }
 
@@ -131,11 +132,18 @@ impl ManifestFilterManager {
             });
     }
 
-    /// Whether a file to delete is said to be listed in `manifest_file`.
-    fn is_named_by_deleted_file(&self, manifest_file: &ManifestFile) -> bool {
-        self.deleted_files.values().any(|deleted| {
-            deleted.manifest_path.as_deref() == Some(manifest_file.manifest_path.as_str())
-        })
+    // A Puffin file can hold vectors for several data files. Match an
+    // individual vector by the file it references, never by the Puffin path.
+    fn removes(&self, entry: &ManifestEntry, content: ManifestContentType) -> bool {
+        entry.is_alive()
+            && match content {
+                ManifestContentType::Data => self.deleted_files.contains_key(entry.file_path()),
+                ManifestContentType::Deletes => entry
+                    .data_file()
+                    .referenced_data_file
+                    .as_ref()
+                    .is_some_and(|path| self.deleted_files.contains_key(path)),
+            }
     }
 
     /// Whether `manifest_file`, a data manifest, may list a file to delete:
@@ -184,27 +192,13 @@ impl ManifestFilterManager {
         let mut removed_collector = SnapshotSummaryCollector::default();
         let mut found_paths: HashSet<String> = HashSet::new();
 
-        // Only data manifests are filtered, and of those only the ones that
-        // may list a file to delete; every other manifest passes through
-        // unchanged and unread. The manifests the files to delete are said to
-        // be listed in come first, and the others are read only when those
-        // did not list every file.
-        let data_manifests = || {
-            manifests
-                .iter()
-                .enumerate()
-                .filter(|(_, manifest_file)| manifest_file.content == ManifestContentType::Data)
-        };
-        let named: Vec<usize> = data_manifests()
-            .filter(|(_, manifest_file)| self.is_named_by_deleted_file(manifest_file))
-            .map(|(position, _)| position)
-            .collect();
-        let others: Vec<usize> = data_manifests()
-            .filter(|(_, manifest_file)| {
-                !self.is_named_by_deleted_file(manifest_file)
-                    && self.may_hold_deleted_file(table, manifest_file)
-            })
-            .map(|(position, _)| position)
+        // Look up the named manifests once, even for deletes spanning many
+        // partitions. Consult partition summaries only if a hint is missing
+        // or stale. Delete manifests must all be checked for references.
+        let named: HashSet<&str> = self
+            .deleted_files
+            .values()
+            .filter_map(|deleted| deleted.manifest_path.as_deref())
             .collect();
         // What takes the place of a manifest that lists a file to delete, by
         // the manifest's position: `None` when nothing is left to say about it.
@@ -212,13 +206,24 @@ impl ManifestFilterManager {
         // The manifests being written, each with its position.
         let mut writes = FuturesUnordered::new();
         let read_and_start_writes = async {
-            for candidates in [named, others] {
-                let reads: Vec<_> = candidates
-                    .into_iter()
-                    .map(|position| read_candidate(table, &manifests[position], position))
-                    .collect();
+            for first_pass in [true, false] {
+                if !first_pass && found_paths.len() == self.deleted_files.len() {
+                    break;
+                }
+                let reads = manifests
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, manifest)| match manifest.content {
+                        ManifestContentType::Deletes => first_pass && self.remove_references,
+                        ManifestContentType::Data => {
+                            named.contains(manifest.manifest_path.as_str()) == first_pass
+                                && (first_pass || self.may_hold_deleted_file(table, manifest))
+                        }
+                    })
+                    .map(|(position, manifest)| read_candidate(table, manifest, position))
+                    .collect::<Vec<_>>();
                 let mut reads = stream::iter(reads).buffered(MANIFEST_READ_CONCURRENCY);
-                while found_paths.len() < self.deleted_files.len() {
+                while first_pass || found_paths.len() < self.deleted_files.len() {
                     let Some((position, manifest)) = reads.next().await else {
                         break;
                     };
@@ -229,7 +234,7 @@ impl ManifestFilterManager {
                     let has_deletes = manifest
                         .entries()
                         .iter()
-                        .any(|e| e.is_alive() && self.deleted_files.contains_key(e.file_path()));
+                        .any(|e| self.removes(e, manifest_file.content));
 
                     if !has_deletes {
                         // Manifest is unaffected — pass through verbatim.
@@ -260,9 +265,10 @@ impl ManifestFilterManager {
                     let mut surviving_entries: Vec<ManifestEntry> = Vec::new();
                     let mut removed_entries: Vec<ManifestEntry> = Vec::new();
                     for entry in manifest.entries() {
-                        if entry.is_alive() && self.deleted_files.contains_key(entry.file_path()) {
-                            // Record removal metrics.
-                            found_paths.insert(entry.file_path().to_string());
+                        if self.removes(entry, manifest_file.content) {
+                            if manifest_file.content == ManifestContentType::Data {
+                                found_paths.insert(entry.file_path().to_string());
+                            }
                             removed_collector.remove_file(
                                 entry.data_file(),
                                 schema.clone(),
@@ -318,7 +324,7 @@ impl ManifestFilterManager {
                         table,
                         output_file,
                         Some(snapshot_id),
-                        ManifestContentType::Data,
+                        manifest_file.content,
                         schema.clone(),
                         manifest_spec.as_ref().clone(),
                     )?;
@@ -373,22 +379,20 @@ impl ManifestFilterManager {
             .collect();
 
         // Validate that every delete target was found.
-        if self.fail_missing_delete_paths {
+        if found_paths.len() != self.deleted_files.len() {
             let missing: Vec<&str> = self
                 .deleted_files
                 .keys()
                 .filter(|p| !found_paths.contains(p.as_str()))
                 .map(String::as_str)
                 .collect();
-            if !missing.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    format!(
-                        "Failed to find the following files to delete in the current snapshot: {}",
-                        missing.join(", ")
-                    ),
-                ));
-            }
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "Failed to find the following files to delete in the current snapshot: {}",
+                    missing.join(", ")
+                ),
+            ));
         }
 
         Ok((result, removed_collector))
@@ -479,7 +483,6 @@ fn may_hold_partition(
 pub(crate) struct MergingSnapshotProducer {
     operation: Operation,
     added_data_files: Vec<DataFile>,
-    deleted_data_files: Vec<DataFile>,
     filter_manager: ManifestFilterManager,
     commit_uuid: Uuid,
     data_sequence_number: Option<i64>,
@@ -497,10 +500,9 @@ pub(crate) struct MergingSnapshotProducer {
 impl MergingSnapshotProducer {
     pub(crate) fn new(operation: Operation) -> Self {
         Self {
+            filter_manager: ManifestFilterManager::new(operation == Operation::Delete),
             operation,
             added_data_files: Vec::new(),
-            deleted_data_files: Vec::new(),
-            filter_manager: ManifestFilterManager::new(true),
             commit_uuid: Uuid::now_v7(),
             data_sequence_number: None,
             check_duplicate: true,
@@ -528,8 +530,11 @@ impl MergingSnapshotProducer {
     /// Delete `file`, which the manifest at `manifest_path` is said to
     /// list, when one is named.
     pub(crate) fn delete_data_file(&mut self, file: DataFile, manifest_path: Option<String>) {
-        self.filter_manager.add_delete(file.clone(), manifest_path);
-        self.deleted_data_files.push(file);
+        self.filter_manager.add_delete(file, manifest_path);
+    }
+
+    pub(crate) fn is_delete(&self) -> bool {
+        self.operation == Operation::Delete
     }
 
     pub(crate) fn has_added_data_files(&self) -> bool {
@@ -537,7 +542,7 @@ impl MergingSnapshotProducer {
     }
 
     pub(crate) fn has_deleted_data_files(&self) -> bool {
-        !self.deleted_data_files.is_empty()
+        !self.filter_manager.deleted_files.is_empty()
     }
 
     /// Reject a data sequence number above the one the new snapshot will carry.
@@ -578,7 +583,7 @@ impl MergingSnapshotProducer {
             written_files,
         );
         snapshot_producer.validate_added_data_files()?;
-        if self.check_duplicate {
+        if self.check_duplicate && self.has_added_data_files() {
             snapshot_producer
                 .validate_duplicate_files_among(current_manifests)
                 .await?;

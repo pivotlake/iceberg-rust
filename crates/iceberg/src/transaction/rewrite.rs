@@ -15,14 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Transaction action for rewriting data files (compaction).
+//! File-level transactions that rewrite affected manifests.
 //!
-//! [`RewriteFilesAction`] replaces a set of data files with a new set while
-//! keeping the logical table contents unchanged. This is used for compaction —
-//! merging many small files into fewer large ones.
-//!
-//! The resulting snapshot uses [`Operation::Replace`] to indicate that files
-//! were reorganised without changing the data.
+//! A compaction replaces files while preserving every row. A deletion
+//! removes entire files and changes the logical contents of the table.
 
 use std::sync::Arc;
 
@@ -36,11 +32,12 @@ use crate::transaction::written_files::WrittenFiles;
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
-/// A transaction action that rewrites (replaces) data files.
+/// Remove data files, with or without replacements.
 ///
-/// This is the Rust equivalent of Java's `BaseRewriteFiles`. It uses
-/// `MergingSnapshotProducer` to handle manifest filtering and creation,
-/// and commits a snapshot with [`Operation::Replace`].
+/// [`Transaction::rewrite_files`](super::Transaction::rewrite_files)
+/// requires replacements and produces a snapshot with [`Operation::Replace`].
+/// [`Transaction::delete_files`](super::Transaction::delete_files) forbids
+/// additions and produces a snapshot with [`Operation::Delete`].
 ///
 /// # Example
 ///
@@ -82,9 +79,9 @@ pub struct RewriteFilesAction {
 }
 
 impl RewriteFilesAction {
-    pub(crate) fn new(starting_snapshot_id: Option<i64>) -> Self {
+    pub(crate) fn new(starting_snapshot_id: Option<i64>, operation: Operation) -> Self {
         Self {
-            producer: MergingSnapshotProducer::new(Operation::Replace),
+            producer: MergingSnapshotProducer::new(operation),
             starting_snapshot_id,
             starting_manifests: None,
         }
@@ -207,7 +204,14 @@ impl RewriteFilesAction {
                 "Rewrite files requires at least one file to delete",
             ));
         }
-        if !self.producer.has_added_data_files() {
+        if self.producer.is_delete() {
+            if self.producer.has_added_data_files() {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    "A delete cannot add data files",
+                ));
+            }
+        } else if !self.producer.has_added_data_files() {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
                 "Rewrite files requires at least one file to add",
@@ -341,6 +345,113 @@ mod tests {
             }
         }
         None
+    }
+
+    #[tokio::test]
+    async fn test_delete_files_commits_a_delete_snapshot() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let old = make_data_file(&table, "old", 4, 12);
+        let keep = make_data_file(&table, "keep", 3, 9);
+        let table = append_files(&catalog, &table, vec![old.clone(), keep]).await;
+        let tx = Transaction::new(&table);
+
+        let tx = tx.delete_files().delete_file(old).apply(tx).unwrap();
+        let committed = tx.commit(&catalog).await.unwrap();
+
+        let snapshot = committed.metadata().current_snapshot().unwrap();
+        assert_eq!(snapshot.summary().operation, Operation::Delete);
+        let properties = &snapshot.summary().additional_properties;
+        assert_eq!(properties["total-records"], "3");
+        assert_eq!(properties["deleted-records"], "4");
+        assert_eq!(properties["deleted-data-files"], "1");
+        let entries = load_current_entries(&committed).await;
+        assert_eq!(collect_live_paths(&entries), vec!["keep"]);
+        assert_eq!(
+            find_entry_by_path(&entries, "old").status(),
+            ManifestStatus::Deleted
+        );
+        assert_eq!(
+            collect_live_paths(&load_current_entries(&table).await),
+            vec!["keep", "old"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_files_rejects_additions_and_missing_sources() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let old = make_data_file(&table, "old", 1, 10);
+        let other = make_data_file(&table, "other", 1, 10);
+        let table = append_files(&catalog, &table, vec![old.clone()]).await;
+        let tx = Transaction::new(&table);
+
+        let mixed = tx
+            .delete_files()
+            .delete_file(old)
+            .add_file(other.clone())
+            .apply(tx.clone())
+            .unwrap();
+        let missing = tx.delete_files().delete_file(other).apply(tx).unwrap();
+
+        assert_eq!(
+            mixed.commit(&catalog).await.unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+        assert_eq!(
+            missing.commit(&catalog).await.unwrap_err().kind(),
+            ErrorKind::DataInvalid
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_keeps_other_vectors_in_the_same_puffin_file() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let old = make_data_file(&table, "old", 4, 100);
+        let keep = make_data_file(&table, "keep", 5, 100);
+        let table = append_files(&catalog, &table, vec![old.clone(), keep]).await;
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let output = table
+            .file_io()
+            .new_output(format!(
+                "{}/vectors.avro",
+                table.metadata().metadata_location().unwrap()
+            ))
+            .unwrap();
+        let mut writer = ManifestWriterBuilder::new(
+            output,
+            Some(snapshot.snapshot_id()),
+            table.metadata().current_schema().clone(),
+            table.metadata().default_partition_spec().as_ref().clone(),
+        )
+        .build_v3_deletes();
+        for (path, offset) in [("old", 4), ("keep", 14)] {
+            let mut vector = make_data_file(&table, "vectors.puffin", 1, 100);
+            vector.content = DataContentType::PositionDeletes;
+            vector.file_format = DataFileFormat::Puffin;
+            vector.referenced_data_file = Some(path.to_string());
+            vector.content_offset = Some(offset);
+            vector.content_size_in_bytes = Some(10);
+            writer.add_file(vector, snapshot.sequence_number()).unwrap();
+        }
+        append_to_manifest_list(&table, writer.write_manifest_file().await.unwrap()).await;
+        let tx = Transaction::new(&table);
+
+        let tx = tx.delete_files().delete_file(old).apply(tx).unwrap();
+        let committed = tx.commit(&catalog).await.unwrap();
+
+        let entries = load_current_entries(&committed).await;
+        assert_eq!(collect_live_paths(&entries), vec!["keep", "vectors.puffin"]);
+        let vector = entries
+            .iter()
+            .find(|entry| entry.is_alive() && entry.file_path() == "vectors.puffin")
+            .unwrap();
+        assert_eq!(
+            vector.data_file().referenced_data_file().as_deref(),
+            Some("keep")
+        );
+        assert_eq!(vector.data_file().content_offset(), Some(14));
     }
 
     /// E2E: Compact 3 small files into 1 merged file.

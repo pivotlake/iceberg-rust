@@ -75,7 +75,7 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::TableProperties;
+use crate::spec::{Operation, TableProperties};
 use crate::table::Table;
 use crate::transaction::action::BoxedTransactionAction;
 pub use crate::transaction::append::FastAppendAction;
@@ -170,7 +170,20 @@ impl Transaction {
     /// the logical table contents unchanged. The resulting snapshot uses
     /// [`Operation::Replace`](crate::spec::Operation::Replace).
     pub fn rewrite_files(&self) -> RewriteFilesAction {
-        RewriteFilesAction::new(self.table.metadata().current_snapshot_id())
+        RewriteFilesAction::new(
+            self.table.metadata().current_snapshot_id(),
+            Operation::Replace,
+        )
+    }
+
+    /// Remove whole data files in an [`Operation::Delete`] snapshot. Every
+    /// file must still be live at commit, and no files may be added. Delete
+    /// entries specific to a removed data file are removed with it.
+    pub fn delete_files(&self) -> RewriteFilesAction {
+        RewriteFilesAction::new(
+            self.table.metadata().current_snapshot_id(),
+            Operation::Delete,
+        )
     }
 
     /// Creates replace sort order action.

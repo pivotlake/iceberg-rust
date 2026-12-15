@@ -533,7 +533,15 @@ fn update_totals(
         return;
     };
 
-    let new_total = previous_total + added - removed;
+    // External writers may supply stale totals. Omit an impossible total
+    // just as we would an absent one.
+    let Some(new_total) = previous_total
+        .checked_add(added)
+        .and_then(|total| total.checked_sub(removed))
+    else {
+        tracing::warn!("Inconsistent snapshot total for '{total_property}', skipping it");
+        return;
+    };
     summary
         .additional_properties
         .insert(total_property.to_string(), new_total.to_string());
@@ -1227,6 +1235,23 @@ mod tests {
         assert_eq!(props.get(TOTAL_DATA_FILES).unwrap(), "4");
         assert_eq!(props.get(TOTAL_RECORDS).unwrap(), "40");
         assert_eq!(props.get(TOTAL_FILE_SIZE).unwrap(), "400");
+    }
+
+    #[test]
+    fn test_delete_omits_an_inconsistent_previous_total() {
+        let previous = Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([(TOTAL_RECORDS.into(), "1".into())]),
+        };
+        let delete = Summary {
+            operation: Operation::Delete,
+            additional_properties: HashMap::from([(DELETED_RECORDS.into(), "2".into())]),
+        };
+
+        let result = update_snapshot_summaries(delete, Some(&previous), false).unwrap();
+
+        assert!(!result.additional_properties.contains_key(TOTAL_RECORDS));
+        assert_eq!(result.additional_properties[DELETED_RECORDS], "2");
     }
 
     #[test]
