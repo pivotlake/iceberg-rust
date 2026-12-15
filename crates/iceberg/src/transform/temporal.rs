@@ -24,7 +24,7 @@ use arrow_array::{
     Array, ArrayRef, Date32Array, Int32Array, TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
-use chrono::{DateTime, Datelike, Duration};
+use chrono::{DateTime, Datelike};
 
 use super::TransformFunction;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType};
@@ -36,11 +36,6 @@ const MICROSECONDS_PER_HOUR: i64 = 3_600_000_000;
 const NANOSECONDS_PER_HOUR: i64 = 3_600_000_000_000;
 /// Year of unix epoch.
 const UNIX_EPOCH_YEAR: i32 = 1970;
-/// One second in micros.
-const MICROS_PER_SECOND: i64 = 1_000_000;
-/// One second in nanos.
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
-
 /// Extract a date or timestamp year, as years from 1970
 #[derive(Debug)]
 pub struct Year;
@@ -212,57 +207,16 @@ impl TransformFunction for Month {
 pub struct Day;
 
 impl Day {
+    // A fraction of a second before midnight belongs to the earlier day,
+    // including when both dates precede the epoch.
     #[inline]
-    fn day_timestamp_micro(v: i64) -> Result<i32> {
-        let secs = v / MICROS_PER_SECOND;
-
-        let (nanos, offset) = if v >= 0 {
-            let nanos = (v.rem_euclid(MICROS_PER_SECOND) * 1_000) as u32;
-            let offset = 0i64;
-            (nanos, offset)
-        } else {
-            let v = v + 1;
-            let nanos = (v.rem_euclid(MICROS_PER_SECOND) * 1_000) as u32;
-            let offset = 1i64;
-            (nanos, offset)
-        };
-
-        let delta = Duration::new(secs, nanos).ok_or_else(|| {
-            Error::new(
-                ErrorKind::DataInvalid,
-                format!("Failed to create 'TimeDelta' from seconds {secs} and nanos {nanos}"),
-            )
-        })?;
-
-        let days = (delta.num_days() - offset) as i32;
-
-        Ok(days)
+    fn day_timestamp_micro(v: i64) -> i32 {
+        v.div_euclid(24 * MICROSECONDS_PER_HOUR) as i32
     }
 
-    fn day_timestamp_nano(v: i64) -> Result<i32> {
-        let secs = v / NANOS_PER_SECOND;
-
-        let (nanos, offset) = if v >= 0 {
-            let nanos = (v.rem_euclid(NANOS_PER_SECOND)) as u32;
-            let offset = 0i64;
-            (nanos, offset)
-        } else {
-            let v = v + 1;
-            let nanos = (v.rem_euclid(NANOS_PER_SECOND)) as u32;
-            let offset = 1i64;
-            (nanos, offset)
-        };
-
-        let delta = Duration::new(secs, nanos).ok_or_else(|| {
-            Error::new(
-                ErrorKind::DataInvalid,
-                format!("Failed to create 'TimeDelta' from seconds {secs} and nanos {nanos}"),
-            )
-        })?;
-
-        let days = (delta.num_days() - offset) as i32;
-
-        Ok(days)
+    #[inline]
+    fn day_timestamp_nano(v: i64) -> i32 {
+        v.div_euclid(24 * NANOSECONDS_PER_HOUR) as i32
     }
 }
 
@@ -273,12 +227,12 @@ impl TransformFunction for Day {
                 .as_any()
                 .downcast_ref::<TimestampMicrosecondArray>()
                 .unwrap()
-                .try_unary(|v| -> Result<i32> { Self::day_timestamp_micro(v) })?,
+                .unary(Self::day_timestamp_micro),
             DataType::Timestamp(TimeUnit::Nanosecond, _) => input
                 .as_any()
                 .downcast_ref::<TimestampNanosecondArray>()
                 .unwrap()
-                .try_unary(|v| -> Result<i32> { Self::day_timestamp_nano(v) })?,
+                .unary(Self::day_timestamp_nano),
             DataType::Date32 => input
                 .as_any()
                 .downcast_ref::<Date32Array>()
@@ -300,15 +254,13 @@ impl TransformFunction for Day {
     fn transform_literal(&self, input: &Datum) -> Result<Option<Datum>> {
         let val = match (input.data_type(), input.literal()) {
             (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => *v,
-            (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => Self::day_timestamp_micro(*v)?,
+            (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => Self::day_timestamp_micro(*v),
             (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(v)) => {
-                Self::day_timestamp_micro(*v)?
+                Self::day_timestamp_micro(*v)
             }
-            (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(v)) => {
-                Self::day_timestamp_nano(*v)?
-            }
+            (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(v)) => Self::day_timestamp_nano(*v),
             (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(v)) => {
-                Self::day_timestamp_nano(*v)?
+                Self::day_timestamp_nano(*v)
             }
             _ => {
                 return Err(Error::new(
@@ -2566,6 +2518,14 @@ mod test {
         test_timestamp_ns_and_tz_transform("2017-12-01T00:00:00.000000", &month, Datum::int(575));
         test_timestamp_ns_and_tz_transform("1970-01-01T00:00:00.000000", &month, Datum::int(0));
         test_timestamp_ns_and_tz_transform("1969-12-31T00:00:00.000000", &month, Datum::int(-1));
+    }
+
+    #[test]
+    fn test_day_before_negative_midnight() {
+        let day = Box::new(super::Day) as BoxedTransformFunction;
+
+        test_timestamp_and_tz_transform_using_i64(-86_400_500_000, &day, Datum::date(-2));
+        test_timestamp_ns_and_tz_transform_using_i64(-86_400_500_000_000, &day, Datum::date(-2));
     }
 
     #[test]
