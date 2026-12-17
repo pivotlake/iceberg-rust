@@ -36,7 +36,7 @@ use crate::io::OutputFile;
 use crate::spec::{
     DataFile, DataFileFormat, Datum, FieldSummary, FormatVersion, Literal, Manifest,
     ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus, ManifestWriter,
-    ManifestWriterBuilder, Operation, PartitionSpec, SchemaRef, SnapshotSummaryCollector,
+    ManifestWriterBuilder, Operation, PartitionSpec, SchemaRef, SnapshotSummaryCollector, Struct,
     StructType, Summary, TableProperties, Type, update_snapshot_summaries,
 };
 use crate::table::Table;
@@ -94,10 +94,10 @@ pub(crate) fn new_manifest_writer(
 /// file to delete has been found: a snapshot lists a live file in one
 /// manifest, so the manifests after that are kept unread too. A manifest that
 /// lists a file to delete is rewritten while the next ones are read, as many
-/// being written at a time. The manifests
-/// the files to delete are said to be listed in are read first, and the
-/// others, in the order the manifest list has them, only when a file was not
-/// found where it was said to be.
+/// being written at a time. The manifests the files to delete are said to be
+/// listed in are read first. Only when a file was not found where it was said
+/// to be are the others looked at, in the order the manifest list has them,
+/// for those that may list a file still missing.
 pub(crate) struct ManifestFilterManager {
     /// The files to delete, by path.
     deleted_files: HashMap<String, DeletedFile>,
@@ -109,6 +109,28 @@ struct DeletedFile {
     file: DataFile,
     /// The path of the manifest the file is said to be listed in.
     manifest_path: Option<String>,
+}
+
+/// The partitions, under one partition spec, of files to delete that were not
+/// found yet.
+struct MissingPartitions<'a> {
+    /// The type of the partitions, `None` when it cannot be told.
+    partition_type: Option<StructType>,
+    partitions: HashSet<&'a Struct>,
+}
+
+impl MissingPartitions<'_> {
+    /// Whether a data manifest with the partition summaries `summaries`, of
+    /// the spec of these partitions, may list a file of one of them. Without
+    /// summaries, or a type to read them by, it may list any.
+    fn may_be_held(&self, summaries: Option<&[FieldSummary]>) -> bool {
+        let (Some(summaries), Some(partition_type)) = (summaries, &self.partition_type) else {
+            return true;
+        };
+        self.partitions
+            .iter()
+            .any(|partition| may_hold_partition(summaries, partition_type, partition))
+    }
 }
 
 /// How many manifests [`ManifestFilterManager::filter_manifests`] reads at
@@ -133,38 +155,41 @@ impl ManifestFilterManager {
             });
     }
 
-    /// Whether a file to delete is said to be listed in `manifest_file`.
-    fn is_named_by_deleted_file(&self, manifest_file: &ManifestFile) -> bool {
-        self.deleted_files.values().any(|deleted| {
-            deleted.manifest_path.as_deref() == Some(manifest_file.manifest_path.as_str())
-        })
+    /// The paths of the manifests the files to delete are said to be listed
+    /// in.
+    fn collect_named_manifest_paths(&self) -> HashSet<&str> {
+        self.deleted_files
+            .values()
+            .filter_map(|deleted| deleted.manifest_path.as_deref())
+            .collect()
     }
 
-    /// Whether `manifest_file`, a data manifest, may list a file to delete:
-    /// it has the partition spec of one whose partition its partition
-    /// summaries do not rule out. A manifest without summaries, or of a spec
-    /// whose partition type cannot be told, may list any file of its spec.
-    fn may_hold_deleted_file(&self, table: &Table, manifest_file: &ManifestFile) -> bool {
-        let mut same_spec = self
-            .deleted_files
-            .values()
-            .map(|deleted| &deleted.file)
-            .filter(|file| file.partition_spec_id == manifest_file.partition_spec_id)
-            .peekable();
-        if same_spec.peek().is_none() {
-            return false;
-        }
-        let Some(summaries) = manifest_file.partitions.as_deref() else {
-            return true;
-        };
+    /// The partitions of the files to delete whose paths are not among
+    /// `found_paths`, each once, by partition spec id.
+    fn collect_missing_partitions(
+        &self,
+        table: &Table,
+        found_paths: &HashSet<String>,
+    ) -> HashMap<i32, MissingPartitions<'_>> {
         let metadata = table.metadata();
-        let Some(partition_type) = metadata
-            .partition_spec_by_id(manifest_file.partition_spec_id)
-            .and_then(|spec| spec.partition_type(metadata.current_schema()).ok())
-        else {
-            return true;
-        };
-        same_spec.any(|file| may_hold_partition(summaries, &partition_type, file))
+        let mut missing: HashMap<i32, MissingPartitions<'_>> = HashMap::new();
+        for (path, deleted) in &self.deleted_files {
+            if found_paths.contains(path) {
+                continue;
+            }
+            let spec_id = deleted.file.partition_spec_id;
+            missing
+                .entry(spec_id)
+                .or_insert_with(|| MissingPartitions {
+                    partition_type: metadata
+                        .partition_spec_by_id(spec_id)
+                        .and_then(|spec| spec.partition_type(metadata.current_schema()).ok()),
+                    partitions: HashSet::new(),
+                })
+                .partitions
+                .insert(deleted.file.partition());
+        }
+        missing
     }
 
     /// Filter `manifests` by removing entries whose file path is in the delete
@@ -197,27 +222,38 @@ impl ManifestFilterManager {
                 .enumerate()
                 .filter(|(_, manifest_file)| manifest_file.content == ManifestContentType::Data)
         };
-        let named: Vec<usize> = data_manifests()
-            .filter(|(_, manifest_file)| self.is_named_by_deleted_file(manifest_file))
-            .map(|(position, _)| position)
-            .collect();
-        let others: Vec<usize> = data_manifests()
-            .filter(|(_, manifest_file)| {
-                !self.is_named_by_deleted_file(manifest_file)
-                    && self.may_hold_deleted_file(table, manifest_file)
-            })
-            .map(|(position, _)| position)
-            .collect();
+        let named_paths = self.collect_named_manifest_paths();
+        let is_named = |manifest_file: &ManifestFile| {
+            named_paths.contains(manifest_file.manifest_path.as_str())
+        };
         // What takes the place of a manifest that lists a file to delete, by
         // the manifest's position: `None` when nothing is left to say about it.
         let mut filtered: HashMap<usize, Option<ManifestFile>> = HashMap::new();
         // The manifests being written, each with its position.
         let mut writes = FuturesUnordered::new();
         let read_and_start_writes = async {
-            for candidates in [named, others] {
+            for are_named in [true, false] {
+                let candidates: Vec<(usize, &ManifestFile)> = if are_named {
+                    data_manifests()
+                        .filter(|(_, manifest_file)| is_named(manifest_file))
+                        .collect()
+                } else {
+                    let missing = self.collect_missing_partitions(table, &found_paths);
+                    let may_list_missing_file = |manifest_file: &ManifestFile| {
+                        let summaries = manifest_file.partitions.as_deref();
+                        missing
+                            .get(&manifest_file.partition_spec_id)
+                            .is_some_and(|partitions| partitions.may_be_held(summaries))
+                    };
+                    data_manifests()
+                        .filter(|(_, manifest_file)| {
+                            !is_named(manifest_file) && may_list_missing_file(manifest_file)
+                        })
+                        .collect()
+                };
                 let reads: Vec<_> = candidates
                     .into_iter()
-                    .map(|position| read_candidate(table, &manifests[position], position))
+                    .map(|(position, manifest_file)| read_candidate(table, manifest_file, position))
                     .collect();
                 let mut reads = stream::iter(reads).buffered(MANIFEST_READ_CONCURRENCY);
                 while found_paths.len() < self.deleted_files.len() {
@@ -428,17 +464,17 @@ async fn read_candidate(
 }
 
 /// Whether a manifest with the partition summaries `summaries`, one for each
-/// field of `partition_type`, may list `file`: no summary rules out the
-/// file's value of its field. A summary rules a value out when it is null
-/// and the manifest has no null of the field, or when it lies below the
-/// field's lower bound or above its upper bound. Anything that cannot be
+/// field of `partition_type`, may list a file of `partition`: no summary rules
+/// out the partition's value of its field. A summary rules a value out when it
+/// is null and the manifest has no null of the field, or when it lies below
+/// the field's lower bound or above its upper bound. Anything that cannot be
 /// compared rules nothing out.
 fn may_hold_partition(
     summaries: &[FieldSummary],
     partition_type: &StructType,
-    file: &DataFile,
+    partition: &Struct,
 ) -> bool {
-    let values = file.partition().fields();
+    let values = partition.fields();
     let fields = partition_type.fields();
     if values.len() != summaries.len() || fields.len() != summaries.len() {
         return true;
