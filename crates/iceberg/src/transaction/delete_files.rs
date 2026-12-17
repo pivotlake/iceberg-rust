@@ -145,8 +145,14 @@ impl TransactionAction for DeleteFilesAction {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use crate::memory::tests::new_memory_catalog;
-    use crate::spec::{DataFile, ManifestStatus, Operation};
+    use crate::spec::{
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, Literal, ManifestStatus,
+        NestedField, Operation, PrimitiveType, Schema, Struct, Transform, Type,
+        UnboundPartitionSpec,
+    };
     use crate::table::Table;
     use crate::transaction::tests::{
         append_files, append_files_merging_manifests, collect_live_paths, find_entry_by_path,
@@ -154,7 +160,113 @@ mod tests {
         make_v2_minimal_table_in_catalog, make_v3_minimal_table_in_catalog, set_table_properties,
     };
     use crate::transaction::{ApplyTransactionAction, DeleteFilesAction, Transaction};
-    use crate::{Catalog, ErrorKind};
+    use crate::{Catalog, ErrorKind, TableCommit, TableCreation, TableIdent, TableUpdate};
+
+    /// The field id of the partition source column of [`create_table_by_source`].
+    const SOURCE_ID: i32 = 2;
+
+    fn build_schema(source_type: Option<PrimitiveType>) -> Schema {
+        let id = NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long));
+        let source = source_type
+            .map(|source| NestedField::optional(SOURCE_ID, "source", Type::Primitive(source)));
+        Schema::builder()
+            .with_fields([Some(id), source].into_iter().flatten().map(Into::into))
+            .build()
+            .unwrap()
+    }
+
+    /// A table partitioned by its `int` column `source`, whose commits say
+    /// what changed in each partition and merge manifests from two on.
+    async fn create_table_by_source(catalog: &impl Catalog) -> Table {
+        let ident = TableIdent::from_strs(["ns", "by_source"]).unwrap();
+        catalog
+            .create_namespace(ident.namespace(), HashMap::new())
+            .await
+            .unwrap();
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_field(SOURCE_ID, "source", Transform::Identity)
+            .unwrap()
+            .build();
+        let creation = TableCreation::builder()
+            .name(ident.name().to_string())
+            .schema(build_schema(Some(PrimitiveType::Int)))
+            .partition_spec(spec)
+            .properties(
+                [
+                    ("write.summary.partition-limit", "10"),
+                    ("commit.manifest.min-count-to-merge", "2"),
+                ]
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+            )
+            .build();
+        catalog
+            .create_table(ident.namespace(), creation)
+            .await
+            .unwrap()
+    }
+
+    async fn update_table(
+        catalog: &impl Catalog,
+        table: &Table,
+        updates: Vec<TableUpdate>,
+    ) -> Table {
+        let commit = TableCommit::builder()
+            .ident(table.identifier().clone())
+            .requirements(vec![])
+            .updates(updates)
+            .build();
+        catalog.update_table(commit).await.unwrap()
+    }
+
+    /// Stop partitioning by the source column, and drop it.
+    async fn drop_source(catalog: &impl Catalog, table: &Table) -> Table {
+        update_table(catalog, table, vec![
+            TableUpdate::AddSpec {
+                spec: UnboundPartitionSpec::builder().build(),
+            },
+            TableUpdate::SetDefaultSpec { spec_id: -1 },
+            TableUpdate::AddSchema {
+                schema: build_schema(None),
+            },
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+        ])
+        .await
+    }
+
+    /// Make the source column, which the table is partitioned by, a `long`.
+    async fn widen_source(catalog: &impl Catalog, table: &Table) -> Table {
+        update_table(catalog, table, vec![
+            TableUpdate::AddSchema {
+                schema: build_schema(Some(PrimitiveType::Long)),
+            },
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+        ])
+        .await
+    }
+
+    fn make_file_by_source(table: &Table, path: &str, source: Option<Datum>) -> DataFile {
+        let bounds: HashMap<i32, Datum> = source
+            .iter()
+            .map(|source| (SOURCE_ID, source.clone()))
+            .collect();
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(path.to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .lower_bounds(bounds.clone())
+            .upper_bounds(bounds)
+            .partition(
+                source
+                    .into_iter()
+                    .map(|source| Some(source.into()))
+                    .collect(),
+            )
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .build()
+            .unwrap()
+    }
 
     async fn commit_delete(
         catalog: &impl Catalog,
@@ -282,6 +394,104 @@ mod tests {
             find_entry_by_path(&entries, "test/1.parquet").status(),
             ManifestStatus::Deleted
         );
+    }
+
+    #[tokio::test]
+    async fn test_delete_files_keeps_the_rest_of_a_manifest_whose_partition_column_changed() {
+        for is_dropped in [true, false] {
+            let catalog = new_memory_catalog().await;
+            let table = create_table_by_source(&catalog).await;
+            let removed = make_file_by_source(&table, "test/7.parquet", Some(Datum::int(7)));
+            let kept = make_file_by_source(&table, "test/8.parquet", Some(Datum::int(8)));
+            let table = append_files(&catalog, &table, vec![removed.clone(), kept.clone()]).await;
+            let table = if is_dropped {
+                drop_source(&catalog, &table).await
+            } else {
+                widen_source(&catalog, &table).await
+            };
+
+            let table = commit_delete(&catalog, &table, |action| action.delete_file(removed))
+                .await
+                .unwrap();
+
+            let manifests = load_current_manifests(&table).await;
+            let manifest = table.manifest_reader().read(&manifests[0]).await.unwrap();
+            let survivor = find_entry_by_path(manifest.entries(), "test/8.parquet");
+            assert_eq!(collect_live_paths(manifest.entries()), ["test/8.parquet"]);
+            assert_eq!(survivor.data_file(), &kept);
+            assert_eq!(survivor.sequence_number(), Some(1));
+            assert_eq!(survivor.file_sequence_number, Some(1));
+            assert_eq!(manifest.metadata().schema().schema_id(), 0);
+            assert!(summary_value(&table, "partitions.source=7").contains("deleted-records=1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_files_merges_manifests_written_before_and_after_a_widening() {
+        let catalog = new_memory_catalog().await;
+        let table = create_table_by_source(&catalog).await;
+        let removed = make_file_by_source(&table, "test/7.parquet", Some(Datum::int(7)));
+        let before = make_file_by_source(&table, "test/8.parquet", Some(Datum::int(8)));
+        let table = append_files(&catalog, &table, vec![removed.clone(), before]).await;
+        let table = widen_source(&catalog, &table).await;
+        let after = make_file_by_source(&table, "test/9.parquet", Some(Datum::long(9)));
+        let table = append_files(&catalog, &table, vec![after]).await;
+
+        let table = commit_delete(&catalog, &table, |action| {
+            action.with_manifest_merge(true).delete_file(removed)
+        })
+        .await
+        .unwrap();
+
+        let entries = load_current_entries(&table).await;
+        let describe = |path| {
+            let entry = find_entry_by_path(&entries, path);
+            let file = entry.data_file();
+            (
+                file.partition().clone(),
+                file.lower_bounds()[&SOURCE_ID].clone(),
+                entry.sequence_number(),
+            )
+        };
+        let source = |value| Struct::from_iter([Some(Literal::long(value))]);
+        assert_eq!(load_current_manifests(&table).await.len(), 1);
+        assert_eq!(collect_live_paths(&entries), [
+            "test/8.parquet",
+            "test/9.parquet"
+        ]);
+        assert_eq!(
+            describe("test/8.parquet"),
+            (source(8), Datum::long(8), Some(1))
+        );
+        assert_eq!(
+            describe("test/9.parquet"),
+            (source(9), Datum::long(9), Some(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_files_leaves_manifests_of_a_dropped_partition_column_unmerged() {
+        let catalog = new_memory_catalog().await;
+        let table = create_table_by_source(&catalog).await;
+        let removed = make_file_by_source(&table, "test/7.parquet", Some(Datum::int(7)));
+        let table = append_files(&catalog, &table, vec![removed.clone()]).await;
+        let before = make_file_by_source(&table, "test/8.parquet", Some(Datum::int(8)));
+        let table = append_files(&catalog, &table, vec![before]).await;
+        let table = drop_source(&catalog, &table).await;
+        let after = make_file_by_source(&table, "test/9.parquet", None);
+        let table = append_files(&catalog, &table, vec![after]).await;
+
+        let table = commit_delete(&catalog, &table, |action| {
+            action.with_manifest_merge(true).delete_file(removed)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(load_current_manifests(&table).await.len(), 3);
+        assert_eq!(collect_live_paths(&load_current_entries(&table).await), [
+            "test/8.parquet",
+            "test/9.parquet"
+        ]);
     }
 
     #[tokio::test]

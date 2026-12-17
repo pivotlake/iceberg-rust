@@ -32,9 +32,15 @@ pub(crate) mod date {
 
     pub(crate) fn days_to_date(days: i32) -> NaiveDate {
         // This shouldn't fail until the year 262000
-        (DateTime::UNIX_EPOCH + TimeDelta::try_days(days as i64).unwrap())
-            .naive_utc()
-            .date()
+        checked_days_to_date(days).unwrap()
+    }
+
+    /// The date `days` after the Unix epoch, or `None` beyond the years
+    /// [`NaiveDate`] represents.
+    pub(crate) fn checked_days_to_date(days: i32) -> Option<NaiveDate> {
+        DateTime::UNIX_EPOCH
+            .date_naive()
+            .checked_add_signed(TimeDelta::try_days(days as i64)?)
     }
 
     /// Returns unix epoch.
@@ -61,9 +67,15 @@ pub(crate) mod time {
     }
 
     pub(crate) fn microseconds_to_time(micros: i64) -> NaiveTime {
-        let (secs, rem) = (micros / 1_000_000, micros % 1_000_000);
+        checked_microseconds_to_time(micros).unwrap()
+    }
 
-        NaiveTime::from_num_seconds_from_midnight_opt(secs as u32, rem as u32 * 1_000).unwrap()
+    /// The time `micros` after midnight, or `None` outside a day.
+    pub(crate) fn checked_microseconds_to_time(micros: i64) -> Option<NaiveTime> {
+        let secs = u32::try_from(micros.div_euclid(1_000_000)).ok()?;
+        let rem = micros.rem_euclid(1_000_000) as u32;
+
+        NaiveTime::from_num_seconds_from_midnight_opt(secs, rem * 1_000)
     }
 }
 
@@ -76,7 +88,13 @@ pub(crate) mod timestamp {
 
     pub(crate) fn microseconds_to_datetime(micros: i64) -> NaiveDateTime {
         // This shouldn't fail until the year 262000
-        DateTime::from_timestamp_micros(micros).unwrap().naive_utc()
+        checked_microseconds_to_datetime(micros).unwrap()
+    }
+
+    /// The timestamp `micros` after the Unix epoch, or `None` beyond the years
+    /// [`NaiveDateTime`] represents.
+    pub(crate) fn checked_microseconds_to_datetime(micros: i64) -> Option<NaiveDateTime> {
+        DateTime::from_timestamp_micros(micros).map(|time| time.naive_utc())
     }
 
     pub(crate) fn nanoseconds_to_datetime(nanos: i64) -> NaiveDateTime {
@@ -98,15 +116,18 @@ pub(crate) mod timestamptz {
     }
 
     pub(crate) fn microseconds_to_datetimetz(micros: i64) -> DateTime<Utc> {
-        let (secs, rem) = (micros / 1_000_000, micros % 1_000_000);
+        // This shouldn't fail until the year 262000
+        checked_microseconds_to_datetimetz(micros).unwrap()
+    }
 
-        DateTime::from_timestamp(secs, rem as u32 * 1_000).unwrap()
+    /// The timestamp `micros` after the Unix epoch, or `None` beyond the years
+    /// [`DateTime`] represents.
+    pub(crate) fn checked_microseconds_to_datetimetz(micros: i64) -> Option<DateTime<Utc>> {
+        DateTime::from_timestamp_micros(micros)
     }
 
     pub(crate) fn nanoseconds_to_datetimetz(nanos: i64) -> DateTime<Utc> {
-        let (secs, rem) = (nanos / 1_000_000_000, nanos % 1_000_000_000);
-
-        DateTime::from_timestamp(secs, rem as u32).unwrap()
+        DateTime::from_timestamp_nanos(nanos)
     }
 
     /// Nanoseconds since the Unix epoch, or `None` if outside the representable `i64` range

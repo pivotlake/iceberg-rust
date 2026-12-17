@@ -29,7 +29,8 @@ use futures::future::try_join_all;
 
 use crate::error::Result;
 use crate::spec::{
-    Manifest, ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus, TableProperties,
+    Literal, Manifest, ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus,
+    PrimitiveLiteral, PrimitiveType, Struct, StructType, TableProperties,
 };
 use crate::table::Table;
 use crate::transaction::merging::new_manifest_writer;
@@ -56,6 +57,9 @@ use crate::{Error, ErrorKind};
 ///   first manifest while it has fewer than `min_count_to_merge` manifests, so
 ///   that a commit does not rewrite the newest manifests every time. Every
 ///   other bin is rewritten as one manifest.
+/// - A merged manifest is written under the table's current schema. The
+///   partition values of a file written before a source column was widened are
+///   widened with it.
 pub(crate) struct ManifestMergeManager {
     merge_enabled: bool,
     target_size_bytes: u64,
@@ -174,8 +178,9 @@ impl ManifestMergeManager {
     ///
     /// Returns `None`, leaving the bin as it is, when the merged manifest
     /// cannot be written: the table no longer has the spec, the spec no longer
-    /// binds to the current schema, or a carried entry has no data sequence
-    /// number to state.
+    /// binds to the current schema, a partition value is not of the type the
+    /// current schema gives it nor widened to it, or a carried entry has no
+    /// data sequence number to state.
     async fn merge_bin(
         &self,
         table: &Table,
@@ -185,10 +190,10 @@ impl ManifestMergeManager {
         written_files: &WrittenFiles,
     ) -> Result<Option<ManifestFile>> {
         let schema = table.metadata().current_schema();
-        let Some(partition_spec) = table
+        let Some((partition_spec, partition_type)) = table
             .metadata()
             .partition_spec_by_id(bin[0].partition_spec_id)
-            .filter(|spec| spec.partition_type(schema).is_ok())
+            .and_then(|spec| Some((spec, spec.partition_type(schema).ok()?)))
         else {
             return Ok(None);
         };
@@ -200,9 +205,15 @@ impl ManifestMergeManager {
         .await?;
         let mut merged_entries = Vec::new();
         for entry in inputs.iter().flat_map(|manifest| manifest.entries()) {
-            let Some(merged_entry) = to_merged_entry(entry, snapshot_id) else {
+            let Some(mut merged_entry) = to_merged_entry(entry, snapshot_id) else {
                 continue;
             };
+            let Some(partition) =
+                widen_partition(merged_entry.data_file.partition(), &partition_type)
+            else {
+                return Ok(None);
+            };
+            merged_entry.data_file.partition = partition;
             if merged_entry.status != ManifestStatus::Added
                 && merged_entry.sequence_number.is_none()
             {
@@ -302,6 +313,45 @@ fn to_merged_entry(entry: &ManifestEntry, snapshot_id: i64) -> Option<ManifestEn
         }
     }
     Some(merged_entry)
+}
+
+/// `partition` with each value as one of its field's type in `partition_type`,
+/// widened when the source column was since the value was written; `None` when
+/// a value is of neither that type nor one that widens to it.
+fn widen_partition(partition: &Struct, partition_type: &StructType) -> Option<Struct> {
+    let fields = partition_type.fields();
+    if partition.fields().len() != fields.len() {
+        return None;
+    }
+    partition
+        .iter()
+        .zip(fields)
+        .map(|(value, field)| {
+            let Some(value) = value else {
+                return Some(None);
+            };
+            let Literal::Primitive(value) = value else {
+                return None;
+            };
+            let field_type = field.field_type.as_primitive_type()?;
+            widen_value(value, field_type).map(|value| Some(Literal::Primitive(value)))
+        })
+        .collect()
+}
+
+/// `value` as one of `value_type`, by the type promotions a partition source
+/// column may go through: `int` to `long` and `float` to `double`, while a
+/// `decimal` of a higher precision keeps its unscaled value.
+fn widen_value(value: &PrimitiveLiteral, value_type: &PrimitiveType) -> Option<PrimitiveLiteral> {
+    match (value, value_type) {
+        (PrimitiveLiteral::Int(value), PrimitiveType::Long) => {
+            Some(PrimitiveLiteral::Long(i64::from(*value)))
+        }
+        (PrimitiveLiteral::Float(value), PrimitiveType::Double) => {
+            Some(PrimitiveLiteral::Double(f64::from(value.0).into()))
+        }
+        _ => value_type.compatible(value).then(|| value.clone()),
+    }
 }
 
 /// The value of the table property `key`, or `default` when it is not set.

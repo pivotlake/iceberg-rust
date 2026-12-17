@@ -291,58 +291,39 @@ impl PartialOrd for Datum {
 }
 
 impl Display for Datum {
+    /// A value its type does not describe, or that lies beyond what the type
+    /// represents, is shown as it is stored.
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match (&self.r#type, &self.literal) {
-            (_, PrimitiveLiteral::Boolean(val)) => write!(f, "{val}"),
-            (PrimitiveType::Int, PrimitiveLiteral::Int(val)) => write!(f, "{val}"),
-            (PrimitiveType::Long, PrimitiveLiteral::Long(val)) => write!(f, "{val}"),
-            (_, PrimitiveLiteral::Float(val)) => write!(f, "{val}"),
-            (_, PrimitiveLiteral::Double(val)) => write!(f, "{val}"),
+        let typed: Option<String> = match (&self.r#type, &self.literal) {
             (PrimitiveType::Date, PrimitiveLiteral::Int(val)) => {
-                write!(f, "{}", date::days_to_date(*val))
+                date::checked_days_to_date(*val).map(|date| date.to_string())
             }
             (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", time::microseconds_to_time(*val))
+                time::checked_microseconds_to_time(*val).map(|time| time.to_string())
             }
             (PrimitiveType::Timestamp, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", timestamp::microseconds_to_datetime(*val))
+                timestamp::checked_microseconds_to_datetime(*val).map(|time| time.to_string())
             }
             (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", timestamptz::microseconds_to_datetimetz(*val))
+                timestamptz::checked_microseconds_to_datetimetz(*val).map(|time| time.to_string())
             }
             (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", timestamp::nanoseconds_to_datetime(*val))
+                Some(timestamp::nanoseconds_to_datetime(*val).to_string())
             }
             (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", timestamptz::nanoseconds_to_datetimetz(*val))
+                Some(timestamptz::nanoseconds_to_datetimetz(*val).to_string())
             }
-            (_, PrimitiveLiteral::String(val)) => write!(f, r#""{val}""#),
-            (PrimitiveType::Uuid, PrimitiveLiteral::UInt128(val)) => {
-                write!(f, "{}", uuid::Uuid::from_u128(*val))
+            (_, PrimitiveLiteral::String(val)) => Some(format!(r#""{val}""#)),
+            (PrimitiveType::Decimal { scale, .. }, PrimitiveLiteral::Int128(val)) => {
+                Some(decimal_from_i128_with_scale(*val, *scale).to_string())
             }
-            (_, PrimitiveLiteral::Binary(val)) => display_bytes(val, f),
-            (
-                PrimitiveType::Decimal {
-                    precision: _,
-                    scale,
-                },
-                PrimitiveLiteral::Int128(val),
-            ) => {
-                write!(f, "{}", decimal_from_i128_with_scale(*val, *scale))
-            }
-            (_, _) => {
-                unreachable!()
-            }
+            _ => None,
+        };
+        match typed {
+            Some(typed) => f.write_str(&typed),
+            None => f.write_str(&self.literal.to_stored_string()),
         }
     }
-}
-
-fn display_bytes(bytes: &[u8], f: &mut Formatter<'_>) -> std::fmt::Result {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02X}"));
-    }
-    f.write_str(&s)
 }
 
 impl From<Datum> for Literal {

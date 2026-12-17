@@ -39,7 +39,7 @@ use crate::spec::datatypes::{PrimitiveType, Type};
 use crate::transform::{BoxedTransformFunction, create_transform_function};
 
 /// The year the Unix epoch falls in, which every temporal ordinal counts from.
-const UNIX_EPOCH_YEAR: i32 = 1970;
+const UNIX_EPOCH_YEAR: i64 = 1970;
 
 /// Transform is used to transform predicates to partition predicates,
 /// in addition to transforming data values.
@@ -202,13 +202,31 @@ impl Transform {
     ///     "null"
     /// );
     /// assert_eq!(Transform::Year.to_human_string(&int, None), "null");
+    ///
+    /// // A value the declared type does not describe renders as it is stored.
+    /// let long = Type::Primitive(PrimitiveType::Long);
+    /// assert_eq!(
+    ///     Transform::Identity.to_human_string(&long, Some(&Literal::int(7))),
+    ///     "7"
+    /// );
     /// ```
     pub fn to_human_string(&self, field_type: &Type, value: Option<&Literal>) -> String {
+        self.to_human_string_of_type(field_type.as_primitive_type(), value)
+    }
+
+    /// [`to_human_string`](Self::to_human_string) of a value whose field type
+    /// may be unknown: the value then renders as it is stored, unless the
+    /// transform formats it whatever its type.
+    pub(crate) fn to_human_string_of_type(
+        self,
+        field_type: Option<&PrimitiveType>,
+        value: Option<&Literal>,
+    ) -> String {
         let Some(value) = value.and_then(Literal::as_primitive_literal) else {
             return "null".to_string();
         };
 
-        match (*self, value) {
+        match (self, value) {
             (Self::Void, _) => "null".to_string(),
             // The temporal transforms store an ordinal count since the Unix epoch,
             // which the datum arm below cannot render: it would show the raw count
@@ -220,10 +238,10 @@ impl Transform {
             (Self::Month, PrimitiveLiteral::Int(ordinal)) => Self::human_month(ordinal),
             (Self::Day, PrimitiveLiteral::Int(ordinal)) => Self::human_day(ordinal),
             (Self::Hour, PrimitiveLiteral::Int(ordinal)) => Self::human_hour(ordinal),
-            (_, value) => {
-                let field_type = field_type.as_primitive_type().unwrap();
-                Datum::new(field_type.clone(), value).to_human_string()
-            }
+            (_, value) => match field_type {
+                Some(field_type) => Datum::new(field_type.clone(), value).to_human_string(),
+                None => value.to_stored_string(),
+            },
         }
     }
 
@@ -231,7 +249,7 @@ impl Transform {
     ///
     /// Mirrors the output of `TransformUtil.humanYear`.
     fn human_year(year_ordinal: i32) -> String {
-        format!("{:04}", UNIX_EPOCH_YEAR + year_ordinal)
+        format!("{:04}", UNIX_EPOCH_YEAR + i64::from(year_ordinal))
     }
 
     /// Formats a month ordinal, the number of months since 1970-01, as `yyyy-MM`.
@@ -244,7 +262,7 @@ impl Transform {
     fn human_month(month_ordinal: i32) -> String {
         format!(
             "{:04}-{:02}",
-            UNIX_EPOCH_YEAR + month_ordinal.div_euclid(12),
+            UNIX_EPOCH_YEAR + i64::from(month_ordinal.div_euclid(12)),
             1 + month_ordinal.rem_euclid(12)
         )
     }
@@ -254,9 +272,11 @@ impl Transform {
     /// Mirrors the output of `TransformUtil.humanDay`. Like the Java `Days`
     /// transform, whose signature is `toHumanString(Type alwaysDate, Integer
     /// value)`, this ignores the declared field type rather than relying on it being
-    /// `date`.
+    /// `date`. A day beyond the years a date represents is formatted as its ordinal.
     fn human_day(day_ordinal: i32) -> String {
-        let date = date::days_to_date(day_ordinal);
+        let Some(date) = date::checked_days_to_date(day_ordinal) else {
+            return day_ordinal.to_string();
+        };
         format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
     }
 
@@ -1328,6 +1348,33 @@ mod tests {
             ),
             "unformatted"
         );
+    }
+
+    #[test]
+    fn test_to_human_string_of_values_beyond_what_their_type_represents() {
+        let long = |field_type| {
+            let field_type = Type::Primitive(field_type);
+            Transform::Identity.to_human_string(&field_type, Some(&Literal::long(i64::MAX)))
+        };
+
+        assert_eq!(human_int(Transform::Year, i32::MAX), "2147485617");
+        assert_eq!(human_int(Transform::Day, i32::MAX), "2147483647");
+        assert_eq!(
+            human(Transform::Identity, PrimitiveType::Date, i32::MIN),
+            "-2147483648"
+        );
+        assert_eq!(long(PrimitiveType::Time), "9223372036854775807");
+        assert_eq!(long(PrimitiveType::Timestamp), "9223372036854775807");
+        assert_eq!(long(PrimitiveType::Timestamptz), "9223372036854775807");
+    }
+
+    #[test]
+    fn test_to_human_string_of_a_timestamptz_before_the_epoch() {
+        let timestamptz = Type::Primitive(PrimitiveType::Timestamptz);
+
+        let human = Transform::Identity.to_human_string(&timestamptz, Some(&Literal::long(-1)));
+
+        assert_eq!(human, "1969-12-31 23:59:59.999999 UTC");
     }
 
     #[test]

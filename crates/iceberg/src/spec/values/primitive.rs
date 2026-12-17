@@ -47,6 +47,25 @@ pub enum PrimitiveLiteral {
 }
 
 impl PrimitiveLiteral {
+    /// The value as it is stored, without the type that says what it stands
+    /// for: a date is its number of days, and a decimal its unscaled value.
+    pub(crate) fn to_stored_string(&self) -> String {
+        match self {
+            PrimitiveLiteral::Boolean(val) => val.to_string(),
+            PrimitiveLiteral::Int(val) => val.to_string(),
+            PrimitiveLiteral::Long(val) => val.to_string(),
+            PrimitiveLiteral::Float(val) => val.to_string(),
+            PrimitiveLiteral::Double(val) => val.to_string(),
+            PrimitiveLiteral::String(val) => val.clone(),
+            PrimitiveLiteral::Binary(val) => val.iter().map(|b| format!("{b:02X}")).collect(),
+            PrimitiveLiteral::Int128(val) => val.to_string(),
+            // Only a UUID is stored this way.
+            PrimitiveLiteral::UInt128(val) => uuid::Uuid::from_u128(*val).to_string(),
+            PrimitiveLiteral::AboveMax => "above max".to_string(),
+            PrimitiveLiteral::BelowMin => "below min".to_string(),
+        }
+    }
+
     /// Returns true if the Literal represents a primitive type
     /// that can be a NaN, and that it's value is NaN
     pub fn is_nan(&self) -> bool {

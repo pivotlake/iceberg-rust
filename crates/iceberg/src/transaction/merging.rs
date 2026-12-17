@@ -84,7 +84,8 @@ pub(crate) fn new_manifest_writer(
 /// This is equivalent to Java's `ManifestFilterManager`. When a rewrite or
 /// overwrite operation deletes files, the filter manager rewrites affected
 /// manifests so that deleted entries are dropped and surviving entries are
-/// re-emitted with [`ManifestStatus::Existing`].
+/// re-emitted with [`ManifestStatus::Existing`]. A rewritten manifest keeps
+/// the schema it was written under.
 ///
 /// Only the manifests that may list a file to delete are read: a manifest of
 /// another partition spec, or whose partition summaries rule out the
@@ -253,7 +254,10 @@ impl ManifestFilterManager {
                             )
                         })?
                         .clone();
-                    let schema = table.metadata().current_schema().clone();
+                    // The partition values are of the types this schema gives them. The
+                    // table's current one may lack the source column of a spec the
+                    // table no longer writes, or have widened it.
+                    let schema = manifest.metadata().schema().clone();
 
                     // Rewrite: keep surviving entries as EXISTING, and record the
                     // removed ones as DELETED so that the file they name can be

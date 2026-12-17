@@ -157,21 +157,23 @@ impl PartitionSpec {
 
     /// Returns partition path string containing partition type and partition
     /// value as key-value pairs.
+    ///
+    /// A value whose type `schema` does not tell, because it no longer has the
+    /// source column, or has it in another type, is rendered as it is stored.
     pub fn partition_to_path(&self, data: &Struct, schema: SchemaRef) -> String {
-        let partition_type = self.partition_type(&schema).unwrap();
-        let field_types = partition_type.fields();
-
         self.fields
             .iter()
             .enumerate()
             .map(|(i, field)| {
-                let value = data[i].as_ref();
+                let value = data.fields().get(i).and_then(Option::as_ref);
+                let field_type = schema
+                    .field_by_id(field.source_id)
+                    .and_then(|source| field.transform.result_type(&source.field_type).ok());
+                let field_type = field_type.as_ref().and_then(|t| t.as_primitive_type());
                 form_urlencoded::Serializer::new(String::new())
                     .append_pair(
                         &field.name,
-                        &field
-                            .transform
-                            .to_human_string(&field_types[i].field_type, value),
+                        &field.transform.to_human_string_of_type(field_type, value),
                     )
                     .finish()
             })
@@ -1749,6 +1751,45 @@ mod tests {
         assert_eq!(
             spec.partition_to_path(&data, schema.into()),
             "id=42/name=alice/ts_hour=1970-02-11-16/empty_void=null"
+        );
+    }
+
+    #[test]
+    fn test_partition_to_path_under_a_schema_that_dropped_or_widened_the_source_columns() {
+        let build_schema = |fields: Vec<(i32, PrimitiveType)>| {
+            let fields = fields.into_iter().map(|(id, field_type)| {
+                NestedField::optional(id, format!("c{id}"), Type::Primitive(field_type)).into()
+            });
+            Arc::new(Schema::builder().with_fields(fields).build().unwrap())
+        };
+        let written = build_schema(vec![
+            (1, PrimitiveType::Int),
+            (2, PrimitiveType::Date),
+            (3, PrimitiveType::Timestamp),
+        ]);
+        let spec = PartitionSpec::builder(written)
+            .add_partition_field("c1", "widened", Transform::Identity)
+            .unwrap()
+            .add_partition_field("c2", "dropped", Transform::Identity)
+            .unwrap()
+            .add_partition_field("c3", "dropped_day", Transform::Day)
+            .unwrap()
+            .build()
+            .unwrap();
+        let evolved = build_schema(vec![(1, PrimitiveType::Long)]);
+        let data = Struct::from_iter([
+            Some(Literal::int(7)),
+            Some(Literal::int(17332)),
+            Some(Literal::int(17332)),
+        ]);
+
+        let path = spec.partition_to_path(&data, evolved.clone());
+        let path_of_no_values = spec.partition_to_path(&Struct::empty(), evolved);
+
+        assert_eq!(path, "widened=7/dropped=17332/dropped_day=2017-06-15");
+        assert_eq!(
+            path_of_no_values,
+            "widened=null/dropped=null/dropped_day=null"
         );
     }
 
